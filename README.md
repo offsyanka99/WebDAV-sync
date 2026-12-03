@@ -82,19 +82,35 @@ Requirements: JDK 17 and Android SDK 37. Gradle downloads a JDK 21 toolchain for
 ./gradlew :app:testDebugUnitTest
 ```
 
-A signed release needs `keystore.properties` in the project root (gitignored):
+A signed release needs `keystore.properties` in the project root (gitignored). It holds pointers only:
 
 ```properties
-storeFile=release.keystore
-storePassword=...
-keyAlias=...
-keyPassword=...
+storeFile=/home/you/release-key.jks
+keyAlias=release
+```
+
+Keep the passwords out of the repository. Store them in a file outside it, typed at a prompt:
+
+```bash
+mkdir -p ~/.config/webdavsync && chmod 700 ~/.config/webdavsync
+read -s -p "Keystore password: " pw && printf '%s\n' "$pw" > ~/.config/webdavsync/store.pass
+chmod 600 ~/.config/webdavsync/store.pass
 ```
 
 ```bash
-./gradlew :app:assembleRelease
+WEBDAV_SYNC_STORE_PASSWORD_FILE=~/.config/webdavsync/store.pass ./gradlew :app:assembleRelease
 # app/build/outputs/apk/release/WebDAV-sync-1.3.1.apk
 ```
+
+`WEBDAV_SYNC_KEY_PASSWORD_FILE` sets the key password separately; without it the store password is reused. `WEBDAV_SYNC_STORE_PASSWORD` / `WEBDAV_SYNC_KEY_PASSWORD` carry a password directly, and the plaintext `storePassword` / `keyPassword` keys still work. With no password found, the release APK builds unsigned.
+
+Check a signing certificate with:
+
+```bash
+~/Android/Sdk/build-tools/36.0.0/apksigner verify --print-certs app/build/outputs/apk/release/WebDAV-sync-1.3.1.apk
+```
+
+An APK can replace an installed one only when both share the same signing certificate.
 
 Release builds are minified with R8. The app is Kotlin, Jetpack Compose, Hilt, Room, DataStore, and WorkManager. WebDAV uses dav4jvm 5.0.0 on OkHttp 5.5.0. Design notes that are kept in the repository are in [doc/architecture.md](doc/architecture.md).
 

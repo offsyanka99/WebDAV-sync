@@ -1,5 +1,4 @@
 import java.util.Properties
-import java.io.FileInputStream
 import org.gradle.jvm.toolchain.JavaLanguageVersion
 import org.vovchenko.webdavsync.build.StripDav4jvmFactories
 
@@ -10,10 +9,50 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+// Release signing. keystore.properties holds the non-secret pointers only:
+//   storeFile=<absolute path, or path relative to the project root>
+//   keyAlias=<alias>
+// Passwords can stay off disk: WEBDAV_SYNC_STORE_PASSWORD_FILE / WEBDAV_SYNC_KEY_PASSWORD_FILE
+// point at files that contain them, and WEBDAV_SYNC_STORE_PASSWORD / WEBDAV_SYNC_KEY_PASSWORD
+// carry them directly. The plaintext keys storePassword / keyPassword still work. If no password
+// is found, the build produces an unsigned release APK instead of failing.
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+
+fun signingProperty(name: String): String? = keystoreProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+
+fun signingSecret(envName: String, propertyName: String): String? {
+    System.getenv("${envName}_FILE")?.let { path ->
+        val secretFile = file(path)
+        if (!secretFile.exists()) {
+            throw GradleException("${envName}_FILE points at $path, which does not exist.")
+        }
+        return secretFile.readText().trim().takeIf { it.isNotEmpty() }
+    }
+    return System.getenv(envName)?.takeIf { it.isNotBlank() } ?: signingProperty(propertyName)
+}
+
+val signingStoreFile = signingProperty("storeFile")?.let { rootProject.file(it) }
+val signingKeyAlias = signingProperty("keyAlias")
+val signingStorePassword = signingSecret("WEBDAV_SYNC_STORE_PASSWORD", "storePassword")
+// keytool keeps the key password separate, but a keystore created without -keypass reuses the
+// store password, so fall back to it.
+val signingKeyPassword = signingSecret("WEBDAV_SYNC_KEY_PASSWORD", "keyPassword") ?: signingStorePassword
+val signingConfigured = signingStoreFile != null && signingKeyAlias != null && signingStorePassword != null
+
+if (signingStoreFile != null && !signingStoreFile.exists()) {
+    throw GradleException("keystore.properties storeFile points at $signingStoreFile, which does not exist.")
+}
+
+if (signingStoreFile != null && !signingConfigured) {
+    logger.lifecycle(
+        "Release signing: storeFile and keyAlias are set, but no password was found. " +
+            "Set WEBDAV_SYNC_STORE_PASSWORD_FILE (or storePassword in keystore.properties); " +
+            "until then the release APK stays unsigned.",
+    )
 }
 
 android {
@@ -30,12 +69,12 @@ android {
     }
 
     signingConfigs {
-        if (keystorePropertiesFile.exists()) {
+        if (signingConfigured) {
             create("release") {
-                storeFile = rootProject.file(keystoreProperties["storeFile"] as String)
-                storePassword = keystoreProperties["storePassword"] as String
-                keyAlias = keystoreProperties["keyAlias"] as String
-                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = signingStoreFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
             }
         }
     }
@@ -46,7 +85,7 @@ android {
             // shipped unobfuscated). Verified with a real `./gradlew assembleRelease` afterward.
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (keystorePropertiesFile.exists()) {
+            if (signingConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

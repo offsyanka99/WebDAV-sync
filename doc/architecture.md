@@ -59,7 +59,7 @@ flowchart LR
 | Background work | WorkManager 2.12, foreground service type `dataSync` |
 | HTTP / WebDAV | OkHttp 5.5.0 through Ktor 3.6.0 (`ktor-client-okhttp`), dav4jvm 5.0.0. Basic and Digest are Ktor auth. Guava 33.7.2-jre comes with dav4jvm |
 | Local files | SAF `DocumentFile` only. No `MANAGE_EXTERNAL_STORAGE` |
-| Release build | R8 minify + optimize, optional signing via gitignored `keystore.properties` |
+| Release build | R8 minify + optimize, optional signing: `keystore.properties` holds `storeFile` / `keyAlias`, passwords come from `WEBDAV_SYNC_*_PASSWORD_FILE` |
 
 Root Gradle plugins live in `build.gradle.kts`. The app module is `app/build.gradle.kts`. Release APK name: `WebDAV-sync-{versionName}.apk`.
 
@@ -602,7 +602,7 @@ These are properties of the current design, not a claim that every edge is safe.
 ./gradlew :app:assembleRelease   # needs keystore.properties when a signed APK is required
 ```
 
-`keystore.properties` and `*.keystore` / `*.jks` are gitignored. ProGuard rules do not keep the WebDAV stack. There are no app-class keep rules.
+`keystore.properties` and `*.keystore` / `*.jks` are gitignored. `keystore.properties` carries `storeFile` and `keyAlias` only; the passwords come from `WEBDAV_SYNC_STORE_PASSWORD_FILE` / `WEBDAV_SYNC_KEY_PASSWORD_FILE` (files outside the repository) or, for a local-only build, from the plaintext keys in that file. No password means an unsigned release APK. ProGuard rules do not keep the WebDAV stack. There are no app-class keep rules.
 
 Unit tests cover diff cases, conflict names, idle policy, scheduler constraints, folder-change decisions, overview metrics, path sanitizing, Room DAO behavior, the 4 → 5 migration, and WebDAV-Push (XML, protocol client against MockWebServer with AngaraDAV-shaped fixtures, `Push-Dont-Notify`, planner, manager state machine, event routing, status text, log privacy). They run on the JVM with Robolectric where Android APIs are required.
 
