@@ -1,3 +1,5 @@
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-hummersoft-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/hummersoft)
+
 # WebDAV-sync
 
 Android app that keeps folders you choose on the phone in sync with folders on a WebDAV server. You can run a sync yourself, on a schedule, when local files change, or when the server sends a WebDAV-Push notification.
