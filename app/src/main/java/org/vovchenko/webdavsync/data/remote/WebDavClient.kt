@@ -33,7 +33,18 @@ interface WebDavClient : Closeable {
         openContent: () -> InputStream,
     ): Result<String?>
 
-    suspend fun download(remotePath: String): Result<InputStream>
+    /**
+     * GETs [remotePath] and hands the body to [consume] while the response is open; the stream
+     * is not usable afterwards. With [offset] > 0 asks for the file from that byte on, guarded
+     * by [ifRange] (a strong ETag). The server may still send the whole file, so check
+     * [DownloadResponse.startOffset]. Any non-2xx status fails before [consume] runs.
+     */
+    suspend fun <T> download(
+        remotePath: String,
+        offset: Long = 0L,
+        ifRange: String? = null,
+        consume: suspend (DownloadResponse) -> T,
+    ): Result<T>
 
     suspend fun delete(remotePath: String): Result<Unit>
 
@@ -64,3 +75,13 @@ interface WebDavClient : Closeable {
     /** Registration URLs sent as `Push-Dont-Notify` on mutating requests; empty clears it. */
     fun setPushDontNotify(registrationUrls: List<String>)
 }
+
+/** An open GET response body. */
+class DownloadResponse(
+    val body: InputStream,
+    /** Byte of the file where [body] begins: 0 unless the server honored a range request. */
+    val startOffset: Long,
+    /** Size of the whole file when the response states it (Content-Range, else Content-Length). */
+    val totalBytes: Long?,
+    val etag: String?,
+)

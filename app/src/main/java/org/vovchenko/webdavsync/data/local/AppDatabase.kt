@@ -17,8 +17,10 @@ import org.vovchenko.webdavsync.data.local.push.PushRegistrationEntity
         SyncLogEntity::class,
         PushRegistrationEntity::class,
         PushEndpointEntity::class,
+        SyncFileEventEntity::class,
+        SyncPreviewEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -28,6 +30,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun syncFileStateDao(): SyncFileStateDao
     abstract fun syncLogDao(): SyncLogDao
     abstract fun pushDao(): PushDao
+    abstract fun syncFileEventDao(): SyncFileEventDao
+    abstract fun syncPreviewDao(): SyncPreviewDao
 
     companion object {
         const val DATABASE_NAME = "webdav_sync.db"
@@ -79,6 +83,37 @@ abstract class AppDatabase : RoomDatabase() {
                         "`state` TEXT NOT NULL, `vapidPublicKey` TEXT, `endpointUrl` TEXT, `pubKey` TEXT, `authSecret` TEXT, " +
                         "`temporary` INTEGER NOT NULL, `lastError` TEXT, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`accountId`), " +
                         "FOREIGN KEY(`accountId`) REFERENCES `webdav_accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+                )
+            }
+        }
+
+        // CREATE statements copied from schemas/…/6.json. Existing pairs count as confirmed and
+        // keep an empty ignore list, so an upgrade changes nothing about how they sync.
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE folder_pairs ADD COLUMN firstSyncConfirmed INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE folder_pairs ADD COLUMN ignoredFileNames TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE folder_pairs ADD COLUMN conflictPolicy TEXT NOT NULL DEFAULT 'NEWER_WINS'")
+                db.execSQL("ALTER TABLE sync_file_state ADD COLUMN lastSyncedRemoteMtime INTEGER")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sync_file_events` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`folderPairId` INTEGER NOT NULL, `timestamp` INTEGER NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`relativePath` TEXT NOT NULL, `detail` TEXT, " +
+                        "FOREIGN KEY(`folderPairId`) REFERENCES `folder_pairs`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_file_events_folderPairId` ON `sync_file_events` (`folderPairId`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_file_events_timestamp` ON `sync_file_events` (`timestamp`)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sync_previews` (`folderPairId` INTEGER NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `uploads` INTEGER NOT NULL, `downloads` INTEGER NOT NULL, " +
+                        "`deviceDeletes` INTEGER NOT NULL, `cloudDeletes` INTEGER NOT NULL, `conflicts` INTEGER NOT NULL, " +
+                        "`uploadBytes` INTEGER NOT NULL, `downloadBytes` INTEGER NOT NULL, `samplePaths` TEXT NOT NULL, " +
+                        "PRIMARY KEY(`folderPairId`), " +
+                        "FOREIGN KEY(`folderPairId`) REFERENCES `folder_pairs`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
                 )
             }
         }

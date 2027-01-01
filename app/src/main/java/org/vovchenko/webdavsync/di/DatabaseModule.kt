@@ -9,8 +9,10 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import org.vovchenko.webdavsync.data.local.AppDatabase
 import org.vovchenko.webdavsync.data.local.FolderPairDao
+import org.vovchenko.webdavsync.data.local.SyncFileEventDao
 import org.vovchenko.webdavsync.data.local.SyncFileStateDao
 import org.vovchenko.webdavsync.data.local.SyncLogDao
+import org.vovchenko.webdavsync.data.local.SyncPreviewDao
 import org.vovchenko.webdavsync.data.local.WebDavAccountDao
 import org.vovchenko.webdavsync.data.local.push.PushDao
 import javax.inject.Singleton
@@ -28,8 +30,15 @@ object DatabaseModule {
                 AppDatabase.MIGRATION_2_3,
                 AppDatabase.MIGRATION_3_4,
                 AppDatabase.MIGRATION_4_5,
+                AppDatabase.MIGRATION_5_6,
             )
             .build()
+
+    @Provides
+    fun provideSyncFileEventDao(db: AppDatabase): SyncFileEventDao = db.syncFileEventDao()
+
+    @Provides
+    fun provideSyncPreviewDao(db: AppDatabase): SyncPreviewDao = db.syncPreviewDao()
 
     @Provides
     fun providePushDao(db: AppDatabase): PushDao = db.pushDao()

@@ -24,6 +24,8 @@ data class AppSettings(
     val diagnosticLogEnabled: Boolean = false,
     /** WebDAV-Push: start a sync when files change on the server. Opt-in. */
     val instantDownloadEnabled: Boolean = false,
+    /** Shared limit for all transfer bodies in KiB/s; 0 is unlimited. */
+    val transferSpeedLimitKBps: Int = 0,
 ) {
     fun applyBatterySaverProfile(): AppSettings = copy(
         wifiOnly = true,
@@ -41,6 +43,7 @@ data class AppSettings(
         autoSyncIntervalMinutes = autoSyncIntervalMinutes.coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES),
         retryAttempts = retryAttempts.coerceIn(0, MAX_RETRY_ATTEMPTS),
         retryWaitMinutes = retryWaitMinutes.coerceIn(1, MAX_RETRY_WAIT_MINUTES),
+        transferSpeedLimitKBps = transferSpeedLimitKBps.coerceIn(0, MAX_SPEED_LIMIT_KBPS),
     )
 
     fun isBatterySaverProfile(): Boolean =
@@ -59,5 +62,6 @@ data class AppSettings(
         const val MAX_RETRY_ATTEMPTS = 10
         const val MAX_RETRY_WAIT_MINUTES = 24 * 60
         const val MAX_SIZE_LIMIT_BYTES = 1024L * 1024L * 1024L * 1024L // 1 TiB
+        const val MAX_SPEED_LIMIT_KBPS = 1024 * 1024 // 1 GiB/s
     }
 }

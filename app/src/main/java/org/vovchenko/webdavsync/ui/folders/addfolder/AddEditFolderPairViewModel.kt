@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +19,7 @@ import kotlinx.coroutines.launch
 import org.vovchenko.webdavsync.data.local.FolderPairEntity
 import org.vovchenko.webdavsync.data.local.WebDavAccountEntity
 import org.vovchenko.webdavsync.data.local.saf.SafFolderAccess
+import org.vovchenko.webdavsync.data.model.ConflictPolicy
 import org.vovchenko.webdavsync.data.model.SyncMethod
 import org.vovchenko.webdavsync.data.remote.WebDavPathSafety
 import org.vovchenko.webdavsync.data.repository.FolderPairRepository
@@ -37,6 +39,8 @@ data class AddEditFolderPairFormState(
     val syncMethod: SyncMethod = SyncMethod.TWO_WAY,
     val excludeHiddenFiles: Boolean = true,
     val excludedSubfolders: List<String> = emptyList(),
+    val ignoredFileNames: List<String> = FolderPairEntity.DEFAULT_IGNORED_FILE_NAMES,
+    val conflictPolicy: ConflictPolicy = ConflictPolicy.NEWER_WINS,
     val deleteEmptyFolders: Boolean = false,
     val instantUpload: Boolean = false,
     val enabled: Boolean = true,
@@ -71,6 +75,8 @@ private fun FolderPairEntity.toEditorForm(): AddEditFolderPairFormState = AddEdi
     syncMethod = syncMethod,
     excludeHiddenFiles = excludeHiddenFiles,
     excludedSubfolders = excludedSubfolders,
+    ignoredFileNames = ignoredFileNames,
+    conflictPolicy = conflictPolicy,
     deleteEmptyFolders = deleteEmptyFolders,
     instantUpload = instantUpload,
     enabled = enabled,
@@ -83,11 +89,14 @@ class AddEditFolderPairViewModel @Inject constructor(
     private val accountRepository: WebDavAccountRepository,
     private val safFolderAccess: SafFolderAccess,
     private val folderPairEditor: FolderPairEditor,
+    private val appScope: CoroutineScope,
     settingsRepository: SettingsRepository,
     pushRepository: PushRepository,
 ) : ViewModel() {
 
     private val folderPairId: Long? = savedStateHandle.get<Long>("folderPairId")?.takeIf { it > 0 }
+
+    private val pickedFolderUris = mutableSetOf<String>()
 
     /** WebDAV-Push status of the saved pair; null for a new pair or while the feature is off. */
     val pushStatus: StateFlow<String?> = (
@@ -157,6 +166,7 @@ class AddEditFolderPairViewModel @Inject constructor(
     fun setAccountId(value: Long) { form.value = form.value.copy(accountId = value) }
     fun setRemoteFolderPath(value: String) { form.value = form.value.copy(remoteFolderPath = value) }
     fun setSyncMethod(value: SyncMethod) { form.value = form.value.copy(syncMethod = value) }
+    fun setConflictPolicy(value: ConflictPolicy) { form.value = form.value.copy(conflictPolicy = value) }
     fun setExcludeHiddenFiles(value: Boolean) { form.value = form.value.copy(excludeHiddenFiles = value) }
     fun setDeleteEmptyFolders(value: Boolean) { form.value = form.value.copy(deleteEmptyFolders = value) }
     fun setInstantUpload(value: Boolean) { form.value = form.value.copy(instantUpload = value) }
@@ -164,6 +174,7 @@ class AddEditFolderPairViewModel @Inject constructor(
 
     fun onLocalFolderPicked(uri: Uri) {
         safFolderAccess.persistAccess(uri)
+        pickedFolderUris += uri.toString()
         form.value = form.value.copy(localFolderUri = uri.toString())
     }
 
@@ -174,6 +185,19 @@ class AddEditFolderPairViewModel @Inject constructor(
 
     fun removeExcludedSubfolder(index: Int) {
         form.value = form.value.copy(excludedSubfolders = form.value.excludedSubfolders.filterIndexed { i, _ -> i != index })
+    }
+
+    /** Adds a file-name pattern; a path or a duplicate is ignored (names match case-insensitively). */
+    fun addIgnoredFileName(pattern: String) {
+        val name = pattern.trim()
+        if (name.isEmpty() || '/' in name) return
+        val current = form.value.ignoredFileNames
+        if (current.any { it.equals(name, ignoreCase = true) }) return
+        form.value = form.value.copy(ignoredFileNames = current + name)
+    }
+
+    fun removeIgnoredFileName(index: Int) {
+        form.value = form.value.copy(ignoredFileNames = form.value.ignoredFileNames.filterIndexed { i, _ -> i != index })
     }
 
     /** @return false when the form was rejected before a write started. */
@@ -197,6 +221,8 @@ class AddEditFolderPairViewModel @Inject constructor(
                     syncMethod = state.syncMethod,
                     excludeHiddenFiles = state.excludeHiddenFiles,
                     excludedSubfolders = state.excludedSubfolders,
+                    ignoredFileNames = state.ignoredFileNames,
+                    conflictPolicy = state.conflictPolicy,
                     deleteEmptyFolders = state.deleteEmptyFolders,
                     instantUpload = state.instantUpload,
                     enabled = state.enabled,
@@ -219,8 +245,15 @@ class AddEditFolderPairViewModel @Inject constructor(
     fun delete() {
         val id = folderPairId ?: return
         viewModelScope.launch {
-            folderPairRepository.observeById(id).first()?.let { folderPairRepository.delete(it) }
+            folderPairRepository.observeById(id).first()?.let { folderPairEditor.delete(it) }
             events.value = events.value.copy(deleted = true)
         }
+    }
+
+    /** Folders picked here but never saved would otherwise keep a persisted grant forever. */
+    override fun onCleared() {
+        val picked = pickedFolderUris.toList()
+        if (picked.isEmpty()) return
+        appScope.launch { picked.forEach { folderPairEditor.releaseGrantIfUnused(it) } }
     }
 }

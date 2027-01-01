@@ -1,9 +1,11 @@
 package org.vovchenko.webdavsync.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import org.vovchenko.webdavsync.data.model.ConflictPolicy
 import org.vovchenko.webdavsync.data.model.SyncMethod
 
 /** A configured local↔cloud folder pair (requirements.md §Add folder window, plan §3). */
@@ -53,4 +55,23 @@ data class FolderPairEntity(
      * local walk and a remote scan. Written only by the dedicated [FolderPairDao] queries.
      */
     val remoteChangePendingAt: Long? = null,
-)
+    /**
+     * False until the first pass has run. A first pass that would delete anything waits for the
+     * user's approval. Set back to false whenever the baseline is reset. Existing pairs migrate as true.
+     */
+    @ColumnInfo(defaultValue = "1")
+    val firstSyncConfirmed: Boolean = false,
+    /** File-name globs (`*`, `?`, case-insensitive) skipped on both sides. Migrated pairs start empty. */
+    @ColumnInfo(defaultValue = "")
+    val ignoredFileNames: List<String> = DEFAULT_IGNORED_FILE_NAMES,
+    @ColumnInfo(defaultValue = "NEWER_WINS")
+    val conflictPolicy: ConflictPolicy = ConflictPolicy.NEWER_WINS,
+) {
+    companion object {
+        /**
+         * Office lock files and OS folder metadata. Temporary suffixes such as `.tmp` and
+         * `.partial` are always skipped by [org.vovchenko.webdavsync.data.local.saf.PathFilters].
+         */
+        val DEFAULT_IGNORED_FILE_NAMES: List<String> = listOf("~\$*", "Thumbs.db", "desktop.ini", ".DS_Store")
+    }
+}

@@ -1,5 +1,6 @@
 package org.vovchenko.webdavsync.domain.sync
 
+import org.vovchenko.webdavsync.data.local.saf.IgnoredNames
 import org.vovchenko.webdavsync.data.local.saf.PathExclusion
 import org.vovchenko.webdavsync.data.local.saf.PathFilters
 import org.vovchenko.webdavsync.data.remote.DavHref
@@ -25,10 +26,11 @@ class RemoteTreeScanner @Inject constructor() {
         rootPath: String,
         excludedSubfolders: List<String>,
         excludeHiddenFiles: Boolean = false,
+        ignoredNames: IgnoredNames = IgnoredNames.NONE,
     ): Result<List<RemoteFileEntry>> {
         val results = mutableListOf<RemoteFileEntry>()
         val failure = walk(
-            client, rootPath, relativePrefix = "", excludedSubfolders, excludeHiddenFiles, depth = 1, results,
+            client, rootPath, relativePrefix = "", excludedSubfolders, excludeHiddenFiles, ignoredNames, depth = 1, results,
         )
         return failure?.let { Result.failure(it) } ?: Result.success(results)
     }
@@ -40,6 +42,7 @@ class RemoteTreeScanner @Inject constructor() {
         relativePrefix: String,
         excludedSubfolders: List<String>,
         excludeHiddenFiles: Boolean,
+        ignoredNames: IgnoredNames,
         depth: Int,
         out: MutableList<RemoteFileEntry>,
     ): Throwable? {
@@ -53,6 +56,7 @@ class RemoteTreeScanner @Inject constructor() {
             val name = DavHref.childName(resource.path) ?: continue
             if (excludeHiddenFiles && name.startsWith(".")) continue
             if (PathFilters.isTemporary(name)) continue
+            if (!resource.isDirectory && ignoredNames.matches(name)) continue
 
             val relativePath = RelativePaths.joinRelative(relativePrefix, name)
             if (PathExclusion.isExcluded(relativePath, excludedSubfolders)) continue
@@ -75,7 +79,7 @@ class RemoteTreeScanner @Inject constructor() {
 
             if (resource.isDirectory) {
                 val failure = walk(
-                    client, childRemotePath, relativePath, excludedSubfolders, excludeHiddenFiles, depth + 1, out,
+                    client, childRemotePath, relativePath, excludedSubfolders, excludeHiddenFiles, ignoredNames, depth + 1, out,
                 )
                 if (failure != null) return failure
             }

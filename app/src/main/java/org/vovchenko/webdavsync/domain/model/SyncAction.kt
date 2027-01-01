@@ -21,6 +21,8 @@ sealed class SyncAction {
         val remoteSizeBytes: Long = 0L,
         val remoteRelativePath: String = relativePath,
         val remoteEtag: String? = null,
+        /** Server modification time from PROPFIND, stored in the baseline after the download. */
+        val remoteMtime: Long? = null,
     ) : SyncAction()
     data class DeleteLocalFile(override val relativePath: String, val sizeBytes: Long = -1L) : SyncAction()
     data class DeleteRemoteFile(
@@ -45,6 +47,7 @@ sealed class SyncAction {
         val sizeBytes: Long,
         val lastModifiedEpochMillis: Long,
         val remoteEtag: String? = null,
+        val remoteMtime: Long? = null,
     ) : SyncAction()
 
     data class RememberDirectory(override val relativePath: String) : SyncAction()
@@ -75,6 +78,7 @@ sealed class SyncAction {
         val localSizeBytes: Long = 0L,
         val remoteSizeBytes: Long = 0L,
         val remoteEtag: String? = null,
+        val remoteMtime: Long? = null,
     ) : SyncAction()
 
     enum class Side { LOCAL, REMOTE }

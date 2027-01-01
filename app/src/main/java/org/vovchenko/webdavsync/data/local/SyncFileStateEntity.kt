@@ -32,4 +32,10 @@ data class SyncFileStateEntity(
     val lastSyncedEtag: String? = null,
     /** True for directory rows. File rows stay false. */
     val isDirectory: Boolean = false,
+    /**
+     * Server modification time seen at the last sync. Compared only with later server times, so
+     * clock skew does not matter. It detects remote edits when the server sends no ETag.
+     * Null after an upload (the server picks its own time) until the next pass fills it in.
+     */
+    val lastSyncedRemoteMtime: Long? = null,
 )

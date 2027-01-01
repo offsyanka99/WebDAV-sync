@@ -13,6 +13,8 @@ data class SyncOutcome(
     val cancelled: Boolean = false,
     /** Files skipped (e.g. size limit) — not counted as uploads/downloads. */
     val skipped: Int = 0,
+    /** Local paths written by this pass (downloads and conflict copies), for the media scanner. */
+    val downloadedPaths: List<String> = emptyList(),
 ) {
     val hasErrors: Boolean get() = errors > 0 && !cancelled
     val totalChanges: Int get() = uploaded + downloaded + deletedLocal + deletedRemote

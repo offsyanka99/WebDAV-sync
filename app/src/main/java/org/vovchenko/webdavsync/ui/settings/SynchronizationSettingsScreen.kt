@@ -1,5 +1,6 @@
 package org.vovchenko.webdavsync.ui.settings
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,11 +14,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -34,7 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import org.vovchenko.webdavsync.data.local.settings.AppSettings
 import org.vovchenko.webdavsync.push.PushServiceOption
 import org.vovchenko.webdavsync.ui.components.AppScaffold
@@ -111,6 +120,10 @@ fun SynchronizationSettingsScreen(
                 onCheckedChange = { viewModel.update { s -> s.copy(allowParallelTransfers = it) } },
                 help = PARALLEL_TRANSFERS_INFO,
                 helpStyle = SettingHelpStyle.InlineInfo,
+            )
+            SpeedLimitField(
+                valueKBps = settings.transferSpeedLimitKBps,
+                onValueChange = { limit -> viewModel.update { it.copy(transferSpeedLimitKBps = limit) } },
             )
 
             HorizontalDivider()
@@ -258,6 +271,55 @@ private fun Stepper(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpeedLimitField(valueKBps: Int, onValueChange: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+            OutlinedTextField(
+                value = speedLimitLabel(valueKBps),
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Transfer speed limit") },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                modifier = Modifier
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                    .fillMaxWidth(),
+            )
+            ExposedDropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.background(MaterialTheme.colorScheme.surface),
+            ) {
+                SPEED_LIMIT_CHOICES_KBPS.forEach { choice ->
+                    DropdownMenuItem(
+                        text = { Text(speedLimitLabel(choice)) },
+                        onClick = {
+                            onValueChange(choice)
+                            expanded = false
+                        },
+                        colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.onSurface),
+                    )
+                }
+            }
+        }
+        HelpText(SPEED_LIMIT_INFO)
+    }
+}
+
+private fun speedLimitLabel(kBps: Int): String = when {
+    kBps <= 0 -> "No limit"
+    kBps % 1024 == 0 -> "${kBps / 1024} MB/s"
+    else -> "$kBps KB/s"
+}
+
+private val SPEED_LIMIT_CHOICES_KBPS = listOf(0, 256, 512, 1024, 2048, 5120, 10240, 20480, 51200)
+
+private const val SPEED_LIMIT_INFO =
+    "Shared by all uploads and downloads of a sync, so a sync does not take the whole connection."
+
 private const val WIFI_ONLY_INFO =
     "When enabled, sync runs only on unmetered networks (typically Wi‑Fi). " +
         "Manual, scheduled, and follow-up syncs wait until Wi‑Fi is available. " +
@@ -380,7 +442,7 @@ private fun HelpText(text: String) {
 
 private const val INSTANT_DOWNLOAD_SUMMARY =
     "Starts a sync when files change on the server. Needs a server with WebDAV-Push for files " +
-        "(AngaraDAV 2.5.3+). Regular auto-sync keeps running as a safety net."
+        "(NexusDAV). Regular auto-sync keeps running as a safety net."
 
 private const val INSTANT_DOWNLOAD_INFO =
     "The server notifies this device when files change in a synced folder, and that folder pair syncs " +
@@ -392,8 +454,9 @@ private const val INSTANT_DOWNLOAD_INFO =
         "appears in the list.\n\n" +
         "Either way, notifications are end-to-end encrypted: the push service sees when they arrive and an " +
         "opaque folder ID, never file names or contents. Push-triggered syncs follow Wi‑Fi only, charging, " +
-        "and battery settings. The server must have WebDAV-Push for files turned on, and must accept the push " +
-        "service's address (AngaraDAV: fcm.googleapis.com or your ntfy host in push_allowed_hosts, if that list is set)."
+        "and battery settings. The server must have WebDAV-Push for files turned on. In NexusDAV, turn that on " +
+        "under Settings → Enable Include Files in push. If the push app is on a private network, also turn on " +
+        "Allow private networks."
 
 private const val INTERVAL_WITH_PUSH_INFO =
     "Server changes arrive by push. This interval still controls how often local changes are uploaded " +

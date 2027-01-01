@@ -1,0 +1,19 @@
+{
+  "uniqueId": "com.github.bitfireAT:dav4jvm",
+  "artifactVersion": "6.0.1",
+  "name": "dav4jvm",
+  "description": "WebDAV library for the JVM. The copy in this app is modified at build time: the CalDAV/CardDAV property factories are removed (see buildSrc/src/main/kotlin/org/vovchenko/webdavsync/build/Dav4jvmFactoryVisitor.kt in the WebDAV-sync source repository). Source code of the unmodified library: https://github.com/bitfireAT/dav4jvm",
+  "website": "https://github.com/bitfireAT/dav4jvm",
+  "developers": [
+    {
+      "name": "bitfire web engineering GmbH",
+      "organisationUrl": "https://www.bitfire.at"
+    }
+  ],
+  "scm": {
+    "url": "https://github.com/bitfireAT/dav4jvm"
+  },
+  "licenses": [
+    "MPL-2.0"
+  ]
+}

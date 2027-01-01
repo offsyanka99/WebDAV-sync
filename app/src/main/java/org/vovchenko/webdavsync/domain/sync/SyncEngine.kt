@@ -5,20 +5,29 @@ import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import org.vovchenko.webdavsync.data.local.FolderPairEntity
+import org.vovchenko.webdavsync.data.local.SyncFileEventEntity
 import org.vovchenko.webdavsync.data.local.SyncLogEntity
 import org.vovchenko.webdavsync.data.local.diagnostics.DiagnosticLogger
+import org.vovchenko.webdavsync.data.local.saf.IgnoredNames
+import org.vovchenko.webdavsync.data.local.saf.LocalFileEntry
 import org.vovchenko.webdavsync.data.local.saf.LocalFileIo
 import org.vovchenko.webdavsync.data.local.saf.LocalTreeFingerprint
 import org.vovchenko.webdavsync.data.local.saf.LocalTreeScanner
+import org.vovchenko.webdavsync.data.local.saf.MediaIndexer
+import org.vovchenko.webdavsync.data.local.saf.PartialDownloads
+import org.vovchenko.webdavsync.data.local.saf.PathExclusion
 import org.vovchenko.webdavsync.data.local.saf.PathFilters
 import org.vovchenko.webdavsync.data.local.saf.SafFolderAccess
 import org.vovchenko.webdavsync.data.model.SyncEventType
+import org.vovchenko.webdavsync.data.model.SyncFileEventKind
 import org.vovchenko.webdavsync.data.remote.WebDavClientSession
 import org.vovchenko.webdavsync.data.repository.FolderPairRepository
 import org.vovchenko.webdavsync.data.repository.PushRepository
 import org.vovchenko.webdavsync.data.repository.SettingsRepository
+import org.vovchenko.webdavsync.data.repository.SyncFileEventRepository
 import org.vovchenko.webdavsync.data.repository.SyncFileStateRepository
 import org.vovchenko.webdavsync.data.repository.SyncLogRepository
+import org.vovchenko.webdavsync.data.repository.SyncPreviewRepository
 import org.vovchenko.webdavsync.data.repository.WebDavAccountRepository
 import org.vovchenko.webdavsync.domain.model.SyncAction
 import org.vovchenko.webdavsync.domain.model.SyncOutcome
@@ -49,6 +58,9 @@ class SyncEngine @Inject constructor(
     private val syncControl: SyncControl,
     private val diagnosticLogger: DiagnosticLogger,
     private val pushRepository: PushRepository,
+    private val syncFileEventRepository: SyncFileEventRepository,
+    private val syncPreviewRepository: SyncPreviewRepository,
+    private val mediaIndexer: MediaIndexer,
 ) {
     /**
      * @param onNeedsForeground invoked once this pass will do remote I/O or transfers,
@@ -158,8 +170,10 @@ class SyncEngine @Inject constructor(
             )
             return SyncOutcome(durationMs = SystemClock.elapsedRealtime() - elapsedStart)
         }
+        val ignoredNames = IgnoredNames(pair.ignoredFileNames)
+        val partials = mutableListOf<LocalFileEntry>()
         val localEntries = runCatching {
-            localTreeScanner.scan(localRootUri, pair.excludeHiddenFiles, pair.excludedSubfolders)
+            localTreeScanner.scan(localRootUri, pair.excludeHiddenFiles, pair.excludedSubfolders, ignoredNames, partials)
         }.getOrElse {
             if (it is CancellationException) throw it
             diagnosticLogger.e(TAG, "Local scan failed for pair='${pair.name}'", it)
@@ -234,6 +248,7 @@ class SyncEngine @Inject constructor(
             pair.remoteFolderPath,
             pair.excludedSubfolders,
             pair.excludeHiddenFiles,
+            ignoredNames,
         ).getOrElse {
             // The push flag stays set; ERROR already disables the idle shortcuts, so no tight loop.
             diagnosticLogger.e(TAG, "Remote scan failed for pair='${pair.name}'", it)
@@ -247,10 +262,10 @@ class SyncEngine @Inject constructor(
                 "heapFree=${Runtime.getRuntime().freeMemory()}",
         )
 
-        val baseline = dropIgnoredBaseline(pair)
+        val baseline = dropIgnoredBaseline(pair, ignoredNames)
         val diffActions = diffCalculator.computeActions(pair.syncMethod, localEntries, remoteEntries, baseline)
         val hashSweepFresh = IdleSyncPolicy.hashSweepIsFresh(pair.lastContentHashSweepAt, wallStart)
-        val actions = if (hashSweepFresh) {
+        val reconciled = if (hashSweepFresh) {
             diffActions
         } else {
             ZeroMtimeReconciler.apply(
@@ -264,7 +279,19 @@ class SyncEngine @Inject constructor(
                 },
             )
         }
-        diagnosticLogger.i(TAG, "Diff produced ${actions.size} action(s)")
+        val policyApplied = ConflictPolicies.apply(pair.conflictPolicy, reconciled)
+        val actions = policyApplied.actions
+        recordSkippedConflicts(pair, policyApplied.skipped)
+        diagnosticLogger.i(TAG, "Diff produced ${actions.size} action(s), ${policyApplied.skipped.size} conflict(s) skipped by policy")
+
+        if (!pair.firstSyncConfirmed) {
+            if (FirstSyncReview.needsReview(actions)) {
+                return holdForReview(pair, elapsedStart, actions, localEntries)
+            }
+            // Nothing gets deleted, so this pass runs now and later passes need no review.
+            folderPairRepository.setFirstSyncConfirmed(pair.id, true)
+            syncPreviewRepository.delete(pair.id)
+        }
 
         val settings = settingsRepository.settings.first()
         val ctx = TransferContext(
@@ -277,8 +304,13 @@ class SyncEngine @Inject constructor(
             maxParallelTransfers = if (settings.allowParallelTransfers) MAX_PARALLEL_TRANSFERS else 1,
             retryAttempts = settings.retryAttempts,
             retryDelayMs = TimeUnit.MINUTES.toMillis(settings.retryWaitMinutes.toLong()),
+            bandwidth = BandwidthLimiter.forKiBps(settings.transferSpeedLimitKBps),
         )
+        removeStalePartials(localRootUri, partials, wallStart)
+        // Policy-skipped conflicts are not counted as skipped files: they recur every pass and
+        // would turn each idle pass into a logged one. The folder card lists them instead.
         val outcome = transferExecutor.executeAll(actions, ctx)
+        mediaIndexer.index(localRootUri, outcome.downloadedPaths)
 
         if (!outcome.cancelled && pair.deleteEmptyFolders) {
             cleanEmptiedAncestors(pair, client, localRootUri, actions)
@@ -541,7 +573,7 @@ class SyncEngine @Inject constructor(
         val nextFullScan = fullLocalScanAt ?: pair.lastFullLocalScanAt
         val nextSweep = hashSweepAt ?: pair.lastContentHashSweepAt
         if (overwriteLastSync) {
-            folderPairRepository.update(
+            folderPairRepository.updateSyncResult(
                 pair.copy(
                     lastSyncAt = wallEnd,
                     lastSyncDurationMs = duration,
@@ -561,7 +593,7 @@ class SyncEngine @Inject constructor(
             pair.lastFullLocalScanAt != nextFullScan ||
             pair.lastContentHashSweepAt != nextSweep
         ) {
-            folderPairRepository.update(
+            folderPairRepository.updateSyncResult(
                 pair.copy(
                     lastSyncStatus = status,
                     lastLocalFingerprint = nextFp,
@@ -576,20 +608,87 @@ class SyncEngine @Inject constructor(
     }
 
     /**
-     * Hidden and temporary paths are out of scope. Drop their baseline rows before the diff
-     * so a filtered-out file is not classified as a local delete.
+     * Hidden, temporary, and excluded-subfolder paths are out of scope. Drop their baseline rows
+     * before the diff so a filtered-out file is not classified as a local delete. An excluded
+     * subfolder's rows would otherwise outlive the exclusion: once it is removed, a file deleted
+     * on one side while excluded would be compared with the stale row and deleted on the other.
      */
-    private suspend fun dropIgnoredBaseline(pair: org.vovchenko.webdavsync.data.local.FolderPairEntity) =
+    private suspend fun dropIgnoredBaseline(pair: FolderPairEntity, ignoredNames: IgnoredNames) =
         syncFileStateRepository.getForFolderPair(pair.id).filter { row ->
-            val ignored = PathFilters.excludedFromSync(row.relativePath, pair.excludeHiddenFiles)
+            val ignored = PathFilters.excludedFromSync(row.relativePath, pair.excludeHiddenFiles) ||
+                PathExclusion.isExcluded(row.relativePath, pair.excludedSubfolders) ||
+                (!row.isDirectory && ignoredNames.matchesPath(row.relativePath))
             if (ignored) {
                 syncFileStateRepository.deleteForPath(pair.id, row.relativePath)
             }
             !ignored
         }
 
+    /** Saves what the first pass would do and stops before any transfer (item 1). */
+    private suspend fun holdForReview(
+        pair: FolderPairEntity,
+        elapsedStart: Long,
+        actions: List<SyncAction>,
+        localEntries: List<LocalFileEntry>,
+    ): SyncOutcome {
+        val preview = FirstSyncReview.preview(
+            folderPairId = pair.id,
+            actions = actions,
+            localSizes = localEntries.associate { it.relativePath to it.sizeBytes },
+            now = System.currentTimeMillis(),
+        )
+        syncPreviewRepository.save(preview)
+        diagnosticLogger.i(
+            TAG,
+            "First sync of pair='${pair.name}' waits for review: up=${preview.uploads} down=${preview.downloads} " +
+                "delDevice=${preview.deviceDeletes} delCloud=${preview.cloudDeletes} conflicts=${preview.conflicts}",
+        )
+        val duration = finishPair(
+            pair,
+            elapsedStart,
+            status = FirstSyncReview.STATUS,
+            overwriteLastSync = false,
+            syncEndMessage = "First sync is waiting for review",
+        )
+        return SyncOutcome(durationMs = duration)
+    }
+
+    /** A skipped conflict recurs every pass; one event per path and version is enough. */
+    private suspend fun recordSkippedConflicts(pair: FolderPairEntity, skipped: List<SyncAction.Conflict>) {
+        if (skipped.isEmpty()) return
+        val now = System.currentTimeMillis()
+        runCatching {
+            for (conflict in skipped) {
+                syncFileEventRepository.recordOnce(
+                    SyncFileEventEntity(
+                        folderPairId = pair.id,
+                        timestamp = now,
+                        kind = SyncFileEventKind.CONFLICT,
+                        relativePath = conflict.relativePath,
+                        detail = SKIPPED_CONFLICT_DETAIL,
+                    ),
+                )
+            }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            diagnosticLogger.e(TAG, "Could not record skipped conflicts for pair='${pair.name}'", it)
+        }
+    }
+
+    /** Partial downloads nobody continued for [PartialDownloads.STALE_AFTER_MS] belong to old versions. */
+    private fun removeStalePartials(localRootUri: Uri, partials: List<LocalFileEntry>, now: Long) {
+        val cutoff = now - PartialDownloads.STALE_AFTER_MS
+        for (partial in partials) {
+            if (partial.lastModifiedEpochMillis in 1 until cutoff) {
+                val removed = runCatching { localFileIo.delete(localRootUri, partial.relativePath) }.getOrDefault(false)
+                diagnosticLogger.i(TAG, "Stale partial download path=${partial.relativePath} removed=$removed")
+            }
+        }
+    }
+
     private companion object {
         const val TAG = "SyncEngine"
         const val MAX_PARALLEL_TRANSFERS = 4
+        const val SKIPPED_CONFLICT_DETAIL = "Skipped by the conflict policy; both versions were left as they are"
     }
 }

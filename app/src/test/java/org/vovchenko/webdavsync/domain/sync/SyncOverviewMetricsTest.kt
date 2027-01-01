@@ -103,6 +103,30 @@ class SyncOverviewMetricsTest {
     }
 
     @Test
+    fun `a pair waiting for review wins over a newer OK pair but not over an error`() {
+        fun pair(id: Long, status: String, at: Long, enabled: Boolean = true) = FolderPairEntity(
+            id = id, accountId = 1, name = "p$id", remoteFolderPath = "/$id",
+            localFolderUri = "content://$id", lastSyncAt = at, lastSyncStatus = status, enabled = enabled,
+        )
+        val review = pair(1, FirstSyncReview.STATUS, 1_000L)
+        val ok = pair(2, "OK", 9_000L)
+        assertEquals(
+            FirstSyncReview.STATUS,
+            SyncOverviewMetrics.from(listOf(review, ok), emptyList(), syncing = false).lastSyncStatus,
+        )
+        assertEquals(
+            "ERROR",
+            SyncOverviewMetrics.from(listOf(review, ok, pair(3, "ERROR", 500L)), emptyList(), syncing = false)
+                .lastSyncStatus,
+        )
+        assertEquals(
+            "OK",
+            SyncOverviewMetrics.from(listOf(review.copy(enabled = false), ok), emptyList(), syncing = false)
+                .lastSyncStatus,
+        )
+    }
+
+    @Test
     fun `empty pairs yields null last sync`() {
         val metrics = SyncOverviewMetrics.from(emptyList(), emptyList(), syncing = false)
         assertNull(metrics.lastSyncAtMillis)

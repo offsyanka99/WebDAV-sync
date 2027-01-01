@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.first
 import org.vovchenko.webdavsync.R
 import org.vovchenko.webdavsync.data.local.diagnostics.DiagnosticLogger
 import org.vovchenko.webdavsync.data.repository.FolderPairRepository
+import org.vovchenko.webdavsync.data.repository.SyncFileEventRepository
 import org.vovchenko.webdavsync.data.repository.SyncLogRepository
 import org.vovchenko.webdavsync.data.repository.WebDavAccountRepository
 import org.vovchenko.webdavsync.data.remote.WebDavClientFactory
@@ -34,6 +35,7 @@ class SyncWorker @AssistedInject constructor(
     private val connectionRepository: WebDavConnectionRepository,
     private val syncEngine: SyncEngine,
     private val syncLogRepository: SyncLogRepository,
+    private val syncFileEventRepository: SyncFileEventRepository,
     private val notificationHelper: SyncNotificationHelper,
     private val syncControl: SyncControl,
     private val syncProgress: SyncProgress,
@@ -172,6 +174,10 @@ class SyncWorker @AssistedInject constructor(
         syncLogRepository.pruneOlderThan(
             System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(LOG_RETENTION_DAYS),
         )
+        syncFileEventRepository.prune(
+            olderThan = System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(FILE_EVENT_RETENTION_DAYS),
+            keepPerPair = FILE_EVENTS_PER_PAIR,
+        )
 
         // Quota PROPFIND is wasted on an idle no-op (nothing transferred).
         if (sessionHadWork) {
@@ -236,5 +242,7 @@ class SyncWorker @AssistedInject constructor(
         const val KEY_FOLDER_PAIR_IDS = "folder_pair_ids"
         const val KEY_PUSH_PENDING = "push_pending"
         private const val LOG_RETENTION_DAYS = 90L
+        private const val FILE_EVENT_RETENTION_DAYS = 90L
+        private const val FILE_EVENTS_PER_PAIR = 100
     }
 }

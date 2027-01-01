@@ -41,6 +41,7 @@ object ZeroMtimeReconciler {
                     remoteSizeBytes = remote?.sizeBytes ?: 0L,
                     remoteRelativePath = remote?.relativePath ?: path,
                     remoteEtag = remote?.etag,
+                    remoteMtime = remote?.lastModifiedEpochMillis,
                 )
                 SyncMethod.TWO_WAY, SyncMethod.TO_CLOUD -> SyncAction.UploadFile(
                     relativePath = path,

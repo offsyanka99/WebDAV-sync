@@ -1,6 +1,56 @@
 # Changelog
 
-Current version is 1.3.1. Installers are on [Releases](https://github.com/offsyanka99/WebDAV-sync/releases).
+Current version is 1.4.1. Installers are on [Releases](https://github.com/offsyanka99/WebDAV-sync/releases).
+
+## v1.4.1
+
+### Sync
+
+- **A first sync that would delete files waits for you.** A new pair whose first pass would delete anything on either side shows **Review first sync** on its Folders card, with counts, sizes, and the first 50 paths. Nothing is transferred until you tap **Start sync**. Copies and conflicts keep every version, so they run without a review. A pair that already synced is reviewed again only after its account, folder, remote path, or sync method changes. A pair restored from a backup is reviewed like a new one.
+- **A server edit that keeps the same size is downloaded.** When both the server and the last sync have an ETag, a new ETag is an edit. On a server without ETags, a new Last-Modified compared with the server’s own value at the last sync is an edit. The phone’s clock is not compared, so clock skew still does not cause conflicts. The first full pass after the update records the server time of every file and transfers nothing. On a server without ETags it also reads each file once on the phone to store a content hash.
+- **Large downloads resume.** A download is written to a hidden `.webdavsync.partial` file next to the target and replaces it only when complete, so a failed download no longer leaves a cut-off file. With a strong ETag, the next pass continues from the bytes already on disk (`Range` with `If-Range`). A server that ignores the range gets a fresh download. The finished size is checked before the baseline is saved. Unfinished partial files are removed after 3 days.
+- **Per-pair conflict choice.** Two-way pairs have **When a file changed on both sides**: newer version wins (the default and the old behavior), server wins, device wins, or skip and report. The losing version is still kept as a conflicted copy. Skip leaves both versions and lists the file.
+- **Ignored file names.** Each pair has a list of file-name globs (`*` and `?`) skipped on both sides. New pairs start with `~$*`, `Thumbs.db`, `desktop.ini`, and `.DS_Store`. Existing pairs start with an empty list, so they behave as before.
+- **Transfer speed limit.** **Settings → Synchronization → Transfer speed limit** caps the total bytes per second of a pass, from 256 KB/s to 50 MB/s. Default: no limit.
+- **Downloaded photos, videos, and audio show up in the gallery.** After a pass, the media scanner is asked once for the new files in folders on device storage.
+
+### Folders and status
+
+- **Failed files and conflicts are listed per pair.** The Folders card shows the last failed file and why, and opens **Failed files** and **Conflicts** lists with the path, a short reason or which version was kept, and the time. The conflict list has **Open folder** and **Clear list**. Reasons never include server URLs. A new pass replaces the failed list. Entries older than 90 days, or beyond the newest 100 per pair, are removed.
+- **Overview shows REVIEW** (yellow) when a pair waits for its first-sync review. ERROR still wins over REVIEW.
+- **Home-screen shortcut per pair.** The shortcut button on a Folders card pins a home-screen icon that syncs only that pair. It follows the same Wi‑Fi and charging rules as the Sync button. The shortcut cannot be started by other apps.
+- **Open-source licenses** are listed under **Settings → About**. `THIRD_PARTY_NOTICES.md` lists them in the repository.
+- The sync history is pruned after 90 days.
+- A server note, [doc/servers.md](doc/servers.md), lists what Nextcloud, ownCloud, Apache, and `rclone serve webdav` send, with `curl` checks.
+
+### Fixes
+
+- **WebDAV-Push settings name NexusDAV.** The instant-download description and its info dialog no longer say AngaraDAV 2.5.3. On NexusDAV, turn on **Settings → Enable Include Files in push**, and **Allow private networks** when the push app is on a private network.
+- **Long setting explanations scroll.** The (i) dialog on Synchronization keeps the title and OK button on screen and scrolls the rest of the text.
+- **Conflict copy names no longer contain `:`**, which some file systems reject. Names now read `(conflicted copy, device, 2026-12-31 14-05-09)` in UTC.
+- **A file was renamed on the server only by matching its size.** Two different files with the same size could end up with the wrong content on the server. A move now also needs a matching modification time or content hash.
+- **Finishing a pass no longer overwrites a pair edited during it** (status is written with a targeted update).
+- **Turning a pair on or off no longer restores an older copy** of its other settings.
+- **Excluded subfolders and ignored names are also dropped from the baseline**, so an excluded file is not later treated as deleted on the other side.
+- **A server `404` on delete counts as done**, and other server errors are reported with their HTTP status instead of as unknown errors.
+- **Removing a pair, or pointing it at another local folder, releases the old folder permission.**
+- **Refreshing the instant-upload watches no longer cancels every pair’s watch.** Only watches for removed or paused pairs are cancelled.
+- **The About email link** no longer crashes on a phone without an email app.
+- **Android backup excludes the diagnostic log.**
+- **A crafted ignore pattern can no longer stall a sync.** Globs are matched without regular expressions.
+- Backup import cleans ignored names (blank entries, entries with `/`, and duplicates are dropped) and falls back to the default conflict rule for an unknown value. The transfer speed limit is now part of the backup.
+- `SECURITY.md` lists 1.4.x as supported.
+
+### Libraries and build
+
+- Kotlin 2.4.21 to 2.5.0, KSP 2.3.14 to 2.3.16, Android Gradle Plugin 9.4.1 to 9.5.3, Gradle 9.8.1 to 9.9.4 (the wrapper download is checked against a pinned SHA-256).
+- Compose BOM 2026.09.00 to 2026.12.00, Activity Compose 1.13.0 to 1.13.1, Core KTX 1.19.1 to 1.20.0.
+- Hilt 2.60.1 to 2.61. `hilt-navigation-compose` is replaced by `hilt-lifecycle-viewmodel-compose` 1.4.0, its successor.
+- dav4jvm 5.0.0 to 6.0.1, OkHttp and MockWebServer 5.5.0 to 5.5.1, Ktor 3.6.0 to 3.6.3, Guava 33.7.2 to 33.8.0.
+- AboutLibraries 15.3.0 added for the licenses screen.
+- The Material Components library is removed. The window theme now comes from the Android framework.
+- Release builds also shrink unused resources.
+- Database upgrades from v1.3.1 automatically (schema 6).
 
 ## v1.3.1
 

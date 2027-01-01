@@ -8,7 +8,7 @@ Security fixes are published in the current release on [GitHub Releases](https:/
 
 | Version | Supported |
 | --- | --- |
-| 1.2.x | Yes |
+| 1.4.x | Yes |
 | Older | No |
 
 ## Reporting a vulnerability

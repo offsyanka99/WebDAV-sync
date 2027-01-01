@@ -29,11 +29,19 @@ data class SyncOverviewMetrics(
             val anyError = folderPairs.any { pair ->
                 pair.enabled && pair.lastSyncStatus.equals("ERROR", ignoreCase = true)
             }
+            // A review never sets lastSyncAt, so the most recent pair would hide it.
+            val anyReview = folderPairs.any { pair ->
+                pair.enabled && pair.lastSyncStatus == FirstSyncReview.STATUS
+            }
             val recent = RecentChangesCalculator.fromLogs(logs)
             return SyncOverviewMetrics(
                 lastSyncAtMillis = mostRecentPair?.lastSyncAt,
                 lastSyncDurationMs = mostRecentPair?.lastSyncDurationMs,
-                lastSyncStatus = if (anyError) "ERROR" else mostRecentPair?.lastSyncStatus,
+                lastSyncStatus = when {
+                    anyError -> "ERROR"
+                    anyReview -> FirstSyncReview.STATUS
+                    else -> mostRecentPair?.lastSyncStatus
+                },
                 uploaded = recent.uploaded,
                 downloaded = recent.downloaded,
                 deletedDevice = recent.deletedDevice,

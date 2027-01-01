@@ -18,6 +18,7 @@ object SyncStatusDisplay {
         ERROR,
         CANCELLED,
         READY,
+        REVIEW,
         OTHER,
     }
 
@@ -49,12 +50,13 @@ object SyncStatusDisplay {
             "CANCELLED" -> Resolved(text = "CANCELLED", kind = Kind.CANCELLED)
             null, "" -> Resolved(text = TEXT_READY, kind = Kind.READY)
             "READY" -> Resolved(text = TEXT_READY, kind = Kind.READY)
+            FirstSyncReview.STATUS -> Resolved(text = TEXT_REVIEW, kind = Kind.REVIEW)
             else -> Resolved(text = lastSyncStatus, kind = Kind.OTHER)
         }
     }
 
     fun colorRole(kind: Kind): ColorRole = when (kind) {
-        Kind.SYNCING, Kind.CANCELLED -> ColorRole.WARN
+        Kind.SYNCING, Kind.CANCELLED, Kind.REVIEW -> ColorRole.WARN
         Kind.ERROR -> ColorRole.ERROR
         Kind.OK, Kind.READY -> ColorRole.OK
         Kind.OTHER -> ColorRole.NEUTRAL
@@ -62,4 +64,5 @@ object SyncStatusDisplay {
 
     const val TEXT_SYNCING = "Sync in process..."
     const val TEXT_READY = "Ready"
+    const val TEXT_REVIEW = "Waiting for review"
 }

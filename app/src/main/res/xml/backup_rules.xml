@@ -13,4 +13,6 @@
     <exclude domain="database" path="unifiedpush-connector-journal" />
     <exclude domain="sharedpref" path="unifiedpush.connector.xml" />
     <exclude domain="sharedpref" path="UP-embedded_fcm.xml" />
+    <!-- Diagnostic log: server URLs, file names and error details. -->
+    <exclude domain="file" path="diagnostics" />
 </full-backup-content>

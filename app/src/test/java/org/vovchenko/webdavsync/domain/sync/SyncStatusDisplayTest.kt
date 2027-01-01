@@ -34,6 +34,14 @@ class SyncStatusDisplayTest {
     }
 
     @Test
+    fun `a first pass waiting for approval shows the review text`() {
+        val r = SyncStatusDisplay.resolve(lastSyncStatus = FirstSyncReview.STATUS, syncing = false)
+        assertEquals(SyncStatusDisplay.Kind.REVIEW, r.kind)
+        assertEquals(SyncStatusDisplay.TEXT_REVIEW, r.text)
+        assertEquals(SyncStatusDisplay.ColorRole.WARN, r.colorRole)
+    }
+
+    @Test
     fun `color roles match Overview and widget mapping`() {
         assertEquals(
             SyncStatusDisplay.ColorRole.WARN,

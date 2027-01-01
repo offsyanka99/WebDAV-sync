@@ -26,20 +26,34 @@ private fun localState(local: LocalFileEntry?, baseline: SyncFileStateEntity?): 
 
 /**
  * Remote change detection. Size is the stable signal. A stored ETag that disagrees with the
- * live ETag is also a modification, including when the size stayed the same.
- * Missing ETags on either side are not treated as a change (first seed fills the column).
+ * live ETag is also a modification, including when the size stayed the same. Without ETags the
+ * server's Last-Modified is compared to the one stored at the last sync instead.
+ * Missing values on either side are not treated as a change (the next pass fills them in).
  */
 private fun remoteState(remote: RemoteFileEntry?, baseline: SyncFileStateEntity?): ChangeState = when {
     baseline == null -> if (remote != null) ChangeState.NEW else ChangeState.UNCHANGED
     remote == null -> ChangeState.DELETED
     remote.sizeBytes != baseline.lastSyncedSize -> ChangeState.MODIFIED
     etagDiffers(remote, baseline) -> ChangeState.MODIFIED
+    remoteMtimeDiffers(remote, baseline) -> ChangeState.MODIFIED
     else -> ChangeState.UNCHANGED
 }
 
 private fun etagDiffers(remote: RemoteFileEntry, baseline: SyncFileStateEntity): Boolean {
     val live = remote.etag?.takeIf { it.isNotBlank() } ?: return false
     val stored = baseline.lastSyncedEtag?.takeIf { it.isNotBlank() } ?: return false
+    return live != stored
+}
+
+/**
+ * Fallback for servers that send no ETag: a same-size edit on the server only shows up as a new
+ * Last-Modified. Both values come from PROPFIND, so they are compared exactly. Never consulted
+ * when both ETags are known, because some servers touch Last-Modified on metadata changes.
+ */
+private fun remoteMtimeDiffers(remote: RemoteFileEntry, baseline: SyncFileStateEntity): Boolean {
+    if (!remote.etag.isNullOrBlank() && !baseline.lastSyncedEtag.isNullOrBlank()) return false
+    val live = remote.lastModifiedEpochMillis ?: return false
+    val stored = baseline.lastSyncedRemoteMtime ?: return false
     return live != stored
 }
 
@@ -62,15 +76,27 @@ private fun remember(relativePath: String, local: LocalFileEntry, remote: Remote
         sizeBytes = local.sizeBytes,
         lastModifiedEpochMillis = local.lastModifiedEpochMillis,
         remoteEtag = remote?.etag,
+        remoteMtime = remote?.lastModifiedEpochMillis,
     )
 
-/** Baseline is missing or does not yet record the current size, local mtime, or ETag. */
+private fun download(relativePath: String, remote: RemoteFileEntry?, remotePath: String = remote?.relativePath ?: relativePath) =
+    SyncAction.DownloadFile(
+        relativePath = relativePath,
+        remoteSizeBytes = remote?.sizeBytes ?: 0L,
+        remoteRelativePath = remotePath,
+        remoteEtag = remote?.etag,
+        remoteMtime = remote?.lastModifiedEpochMillis,
+    )
+
+/** Baseline is missing or does not yet record the current size, local mtime, ETag or server mtime. */
 private fun needsRemember(local: LocalFileEntry, remote: RemoteFileEntry?, baseline: SyncFileStateEntity?): Boolean {
     if (baseline == null) return true
     if (baseline.lastSyncedSize != local.sizeBytes) return true
     if (!mtimesClose(local.lastModifiedEpochMillis, baseline.lastSyncedMtime)) return true
-    val etag = remote?.etag?.takeIf { it.isNotBlank() } ?: return false
-    return baseline.lastSyncedEtag != etag
+    val etag = remote?.etag?.takeIf { it.isNotBlank() }
+    if (etag != null && baseline.lastSyncedEtag != etag) return true
+    val remoteMtime = remote?.lastModifiedEpochMillis ?: return false
+    return baseline.lastSyncedRemoteMtime != remoteMtime
 }
 
 /**
@@ -110,10 +136,10 @@ sealed interface SyncMethodStrategy {
                 }
                 lState == ChangeState.UNCHANGED && rState != ChangeState.UNCHANGED -> when (rState) {
                     ChangeState.DELETED -> SyncAction.DeleteLocalFile(relativePath, local?.sizeBytes ?: -1L)
-                    else -> SyncAction.DownloadFile(relativePath, remote?.sizeBytes ?: 0L, remotePath, remote?.etag)
+                    else -> download(relativePath, remote, remotePath)
                 }
                 lState == ChangeState.DELETED && rState == ChangeState.DELETED -> null
-                lState == ChangeState.DELETED -> SyncAction.DownloadFile(relativePath, remote?.sizeBytes ?: 0L, remotePath, remote?.etag)
+                lState == ChangeState.DELETED -> download(relativePath, remote, remotePath)
                 rState == ChangeState.DELETED -> SyncAction.UploadFile(relativePath, remotePath, remote?.etag)
                 local != null && remote != null && local.sizeBytes == remote.sizeBytes ->
                     if (needsRemember(local, remote, baseline)) remember(relativePath, local, remote) else null
@@ -122,7 +148,7 @@ sealed interface SyncMethodStrategy {
                 ) -> if (local.sizeBytes >= remote.sizeBytes) {
                     SyncAction.UploadFile(relativePath, remotePath, remote.etag)
                 } else {
-                    SyncAction.DownloadFile(relativePath, remote.sizeBytes, remotePath, remote.etag)
+                    download(relativePath, remote, remotePath)
                 }
                 else -> SyncAction.Conflict(
                     relativePath = relativePath,
@@ -131,6 +157,7 @@ sealed interface SyncMethodStrategy {
                     localSizeBytes = local?.sizeBytes ?: 0L,
                     remoteSizeBytes = remote?.sizeBytes ?: 0L,
                     remoteEtag = remote?.etag,
+                    remoteMtime = remote?.lastModifiedEpochMillis,
                 )
             }
         }
@@ -173,14 +200,15 @@ sealed interface SyncMethodStrategy {
             } else {
                 null
             }
-            local == null -> SyncAction.DownloadFile(relativePath, remote.sizeBytes, remote.relativePath, remote.etag)
+            local == null -> download(relativePath, remote)
             baseline == null && local.sizeBytes == remote.sizeBytes -> remember(relativePath, local, remote)
-            baseline == null -> SyncAction.DownloadFile(relativePath, remote.sizeBytes, remote.relativePath, remote.etag)
+            baseline == null -> download(relativePath, remote)
             remote.sizeBytes == baseline.lastSyncedSize &&
                 !etagDiffers(remote, baseline) &&
+                !remoteMtimeDiffers(remote, baseline) &&
                 local.sizeBytes == remote.sizeBytes ->
                 if (needsRemember(local, remote, baseline)) remember(relativePath, local, remote) else null
-            else -> SyncAction.DownloadFile(relativePath, remote.sizeBytes, remote.relativePath, remote.etag)
+            else -> download(relativePath, remote)
         }
     }
 
@@ -204,7 +232,8 @@ sealed interface SyncMethodStrategy {
             baseline == null -> SyncAction.UploadFile(relativePath, remote.relativePath, remote.etag)
             localState(local, baseline) == ChangeState.UNCHANGED &&
                 remote.sizeBytes == baseline.lastSyncedSize &&
-                !etagDiffers(remote, baseline) ->
+                !etagDiffers(remote, baseline) &&
+                !remoteMtimeDiffers(remote, baseline) ->
                 if (needsRemember(local, remote, baseline)) remember(relativePath, local, remote) else null
             else -> SyncAction.UploadFile(relativePath, remote.relativePath, remote.etag)
         }

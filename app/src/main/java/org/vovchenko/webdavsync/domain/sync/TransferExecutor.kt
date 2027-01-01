@@ -10,18 +10,26 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.vovchenko.webdavsync.data.local.SyncFileEventEntity
 import org.vovchenko.webdavsync.data.local.SyncFileStateEntity
 import org.vovchenko.webdavsync.data.local.diagnostics.DiagnosticLogger
 import org.vovchenko.webdavsync.data.local.saf.LocalFileIo
 import org.vovchenko.webdavsync.data.local.saf.MimeTypes
+import org.vovchenko.webdavsync.data.local.saf.PartialDownloads
+import org.vovchenko.webdavsync.data.model.SyncFileEventKind
+import org.vovchenko.webdavsync.data.remote.HttpContentRange
+import org.vovchenko.webdavsync.data.remote.UnusableRangeResponse
 import org.vovchenko.webdavsync.data.remote.WebDavClient
 import org.vovchenko.webdavsync.data.remote.WebDavException
+import org.vovchenko.webdavsync.data.repository.SyncFileEventRepository
 import org.vovchenko.webdavsync.data.repository.SyncFileStateRepository
 import org.vovchenko.webdavsync.domain.model.SyncAction
 import org.vovchenko.webdavsync.domain.model.SyncOutcome
 import org.vovchenko.webdavsync.sync.control.SyncControl
 import org.vovchenko.webdavsync.sync.control.SyncProgress
+import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import javax.inject.Inject
 
 /** Everything [TransferExecutor] needs for one folder pair's transfers. */
@@ -35,6 +43,8 @@ data class TransferContext(
     val maxParallelTransfers: Int,
     val retryAttempts: Int,
     val retryDelayMs: Long,
+    /** Shared by all transfers of the pass; null means unlimited. */
+    val bandwidth: BandwidthLimiter? = null,
 )
 
 private sealed class ActionResult {
@@ -44,8 +54,15 @@ private sealed class ActionResult {
     object DeletedRemote : ActionResult()
     object Skipped : ActionResult()
     object Remembered : ActionResult()
-    data class ConflictResolved(val winningSide: SyncAction.Side) : ActionResult()
-    object Failed : ActionResult()
+    data class ConflictResolved(val winningSide: SyncAction.Side, val copyPath: String) : ActionResult()
+    data class Failed(val reason: String) : ActionResult()
+}
+
+/** Result of streaming a download into its partial file. */
+private sealed class Fetch {
+    data class Done(val sizeBytes: Long, val appended: Boolean, val expectedBytes: Long?) : Fetch()
+    object LimitExceeded : Fetch()
+    data class Failed(val reason: String, val keepPartial: Boolean) : Fetch()
 }
 
 /**
@@ -57,12 +74,14 @@ class TransferExecutor @Inject constructor(
     private val localFileIo: LocalFileIo,
     private val conflictResolver: ConflictResolver,
     private val syncFileStateRepository: SyncFileStateRepository,
+    private val syncFileEventRepository: SyncFileEventRepository,
     private val syncControl: SyncControl,
     private val syncProgress: SyncProgress,
     private val diagnosticLogger: DiagnosticLogger,
 ) {
     suspend fun executeAll(actions: List<SyncAction>, ctx: TransferContext): SyncOutcome {
         var directoryErrors = 0
+        val events = mutableListOf<SyncFileEventEntity>()
         val (directoryActions, fileActions) = actions.partition {
             it is SyncAction.CreateLocalDirectory || it is SyncAction.CreateRemoteDirectory ||
                 it is SyncAction.DeleteLocalDirectory || it is SyncAction.DeleteRemoteDirectory ||
@@ -91,6 +110,7 @@ class TransferExecutor @Inject constructor(
             }
             if (!ok) {
                 directoryErrors++
+                events += failedEvent(ctx, action.relativePath, FailureReasons.FOLDER_CREATE)
                 diagnosticLogger.w(TAG, "Directory action failed path=${action.relativePath}")
             } else {
                 diagnosticLogger.i(TAG, "Dir action done path=${action.relativePath}")
@@ -99,6 +119,7 @@ class TransferExecutor @Inject constructor(
 
         if (syncControl.shouldStop()) {
             diagnosticLogger.i(TAG, "Transfers cancelled after directory phase pairId=${ctx.folderPairId}")
+            recordEvents(ctx.folderPairId, events, replaceFailures = false)
             return SyncOutcome(errors = directoryErrors, cancelled = true)
         }
 
@@ -110,6 +131,7 @@ class TransferExecutor @Inject constructor(
             fileActions = fileActions,
             localSizes = localSizes(fileActions, ctx),
             remoteSizes = remoteSizes(fileActions),
+            isRenameOf = renameCheck(fileActions, ctx),
         )
 
         // Parallel multi‑100MB SAF reads + full-body staging used to OOM/hang with no further
@@ -155,6 +177,20 @@ class TransferExecutor @Inject constructor(
             }.awaitAll()
         }
         val results = primaryResults + deleteResults
+        val resultActions = plan.primary + plan.guardedDeletes.map { it.action }
+        val downloadedPaths = mutableListOf<String>()
+        resultActions.zip(results).forEach { (action, result) ->
+            when (result) {
+                is ActionResult.Failed -> events += failedEvent(ctx, action.relativePath, result.reason)
+                is ActionResult.ConflictResolved -> {
+                    events += conflictEvent(ctx, action.relativePath, result)
+                    if (result.winningSide == SyncAction.Side.REMOTE) downloadedPaths += action.relativePath
+                    downloadedPaths += result.copyPath
+                }
+                ActionResult.Downloaded -> downloadedPaths += action.relativePath
+                else -> Unit
+            }
+        }
 
         for (action in directoryDeletes) {
             if (shouldAbortAtCheckpoint()) break
@@ -163,8 +199,12 @@ class TransferExecutor @Inject constructor(
                 diagnosticLogger.e(TAG, "Directory delete failed path=${action.relativePath}", it)
                 false
             }
-            if (!ok) directoryErrors++
+            if (!ok) {
+                directoryErrors++
+                events += failedEvent(ctx, action.relativePath, FailureReasons.FOLDER_DELETE)
+            }
         }
+        recordEvents(ctx.folderPairId, events)
 
         var uploaded = 0
         var downloaded = 0
@@ -185,7 +225,7 @@ class TransferExecutor @Inject constructor(
                 }
                 ActionResult.Skipped -> skipped++
                 ActionResult.Remembered -> Unit
-                ActionResult.Failed -> errors++
+                is ActionResult.Failed -> errors++
             }
         }
 
@@ -205,7 +245,54 @@ class TransferExecutor @Inject constructor(
             errors = errors,
             cancelled = syncControl.isCancelled,
             skipped = skipped,
+            downloadedPaths = downloadedPaths,
         )
+    }
+
+    private fun failedEvent(ctx: TransferContext, relativePath: String, reason: String) = SyncFileEventEntity(
+        folderPairId = ctx.folderPairId,
+        timestamp = System.currentTimeMillis(),
+        kind = SyncFileEventKind.FAILED,
+        relativePath = relativePath,
+        detail = reason,
+    )
+
+    private fun conflictEvent(
+        ctx: TransferContext,
+        relativePath: String,
+        result: ActionResult.ConflictResolved,
+    ): SyncFileEventEntity {
+        val copyName = result.copyPath.substringAfterLast('/')
+        val detail = if (result.winningSide == SyncAction.Side.LOCAL) {
+            "Kept the device version; the server version was saved as $copyName"
+        } else {
+            "Kept the server version; the device version was saved as $copyName"
+        }
+        return SyncFileEventEntity(
+            folderPairId = ctx.folderPairId,
+            timestamp = System.currentTimeMillis(),
+            kind = SyncFileEventKind.CONFLICT,
+            relativePath = relativePath,
+            detail = detail,
+        )
+    }
+
+    /**
+     * Failures describe the latest pass, so they replace the previous pass's; conflicts stay until
+     * the user clears them. Event rows are a convenience: a failed insert never fails the pass.
+     */
+    private suspend fun recordEvents(
+        folderPairId: Long,
+        events: List<SyncFileEventEntity>,
+        replaceFailures: Boolean = true,
+    ) {
+        runCatching {
+            if (replaceFailures) syncFileEventRepository.clear(folderPairId, SyncFileEventKind.FAILED)
+            syncFileEventRepository.record(events)
+        }.onFailure {
+            if (it is CancellationException) throw it
+            diagnosticLogger.e(TAG, "Could not record ${events.size} file event(s)", it)
+        }
     }
 
     private suspend fun executeDirectoryAction(action: SyncAction, ctx: TransferContext): Boolean = when (action) {
@@ -250,7 +337,7 @@ class TransferExecutor @Inject constructor(
     private suspend fun executeFileActionWithRetry(action: SyncAction, ctx: TransferContext): ActionResult {
         if (shouldAbortAtCheckpoint()) return ActionResult.Skipped
 
-        var lastResult: ActionResult = ActionResult.Failed
+        var lastResult: ActionResult = ActionResult.Failed("Not attempted")
         val maxAttempts = ctx.retryAttempts.coerceAtLeast(1)
         for (attempt in 1..maxAttempts) {
             if (shouldAbortAtCheckpoint()) return ActionResult.Skipped
@@ -261,13 +348,17 @@ class TransferExecutor @Inject constructor(
                 // that had already completed, and re-created "conflicted copy" duplicates.
                 if (it is CancellationException) throw it
                 diagnosticLogger.e(TAG, "File action threw path=${action.relativePath} attempt=$attempt/$maxAttempts", it)
-                ActionResult.Failed
+                ActionResult.Failed(FailureReasons.of(it))
             }
             if (syncControl.shouldStop()) return ActionResult.Skipped
-            val isRetryable = lastResult == ActionResult.Failed
-            if (!isRetryable || attempt == maxAttempts) {
-                if (lastResult == ActionResult.Failed) {
-                    diagnosticLogger.w(TAG, "File action failed path=${action.relativePath} after $attempt attempt(s)")
+            val failed = lastResult as? ActionResult.Failed
+            if (failed == null || attempt == maxAttempts) {
+                if (failed != null) {
+                    diagnosticLogger.w(
+                        TAG,
+                        "File action failed path=${action.relativePath} after $attempt attempt(s): " +
+                            failed.reason,
+                    )
                 }
                 return lastResult
             }
@@ -285,6 +376,7 @@ class TransferExecutor @Inject constructor(
             action.remoteSizeBytes,
             ctx,
             remoteEtag = action.remoteEtag,
+            remoteMtime = action.remoteMtime,
         )
         is SyncAction.DeleteLocalFile -> deleteLocalFile(action.relativePath, ctx)
         is SyncAction.DeleteRemoteFile -> deleteRemoteFile(action.relativePath, action.remoteRelativePath, ctx)
@@ -305,7 +397,7 @@ class TransferExecutor @Inject constructor(
         val local = localFileIo.statOrNull(ctx.localRootUri, relativePath)
         if (local == null) {
             diagnosticLogger.w(TAG, "Upload skipped — local file not found path=$relativePath")
-            return ActionResult.Failed
+            return ActionResult.Failed(FailureReasons.LOCAL_MISSING)
         }
         if (local.sizeBytes < 0L) {
             diagnosticLogger.w(TAG, "Skip upload of unreadable local file path=$relativePath")
@@ -325,7 +417,7 @@ class TransferExecutor @Inject constructor(
         localFileIo.openInputStream(ctx.localRootUri, relativePath)?.close()
             ?: run {
                 diagnosticLogger.w(TAG, "Upload failed — cannot open local stream path=$relativePath")
-                return ActionResult.Failed
+                return ActionResult.Failed(FailureReasons.LOCAL_UNREADABLE)
             }
         val remotePath = RemotePaths.join(ctx.remoteRootPath, remoteRelativePath)
         val fileName = relativePath.substringAfterLast('/')
@@ -335,18 +427,22 @@ class TransferExecutor @Inject constructor(
             contentType = MimeTypes.guess(fileName),
             contentLength = local.sizeBytes,
             openContent = {
-                localFileIo.openInputStream(ctx.localRootUri, relativePath)
-                    ?: throw java.io.IOException("Cannot re-open local stream path=$relativePath")
+                (
+                    localFileIo.openInputStream(ctx.localRootUri, relativePath)
+                        ?: throw IOException("Cannot re-open local stream path=$relativePath")
+                    ).throttled(ctx.bandwidth)
             },
         )
         if (result.isFailure) {
-            diagnosticLogger.w(TAG, "Upload failed path=$relativePath: ${result.exceptionOrNull()?.message}")
-            Log.w(TAG, "Upload failed path=$relativePath: ${result.exceptionOrNull()?.message}")
+            val error = result.exceptionOrNull()
+            diagnosticLogger.w(TAG, "Upload failed path=$relativePath: ${error?.message}")
+            Log.w(TAG, "Upload failed path=$relativePath: ${error?.message}")
             // A cancelled PUT must not delete a copy that actually landed.
             if (!syncControl.shouldStop()) {
                 runCatching { deleteIncompleteRemoteAfterFailedUpload(remotePath, local.sizeBytes, ctx) }
+                    .onFailure { if (it is CancellationException) throw it }
             }
-            return ActionResult.Failed
+            return ActionResult.Failed(error?.let(FailureReasons::of) ?: "Upload failed")
         }
 
         // Re-stat after upload: never treat a wiped/empty local file as a successful transfer.
@@ -356,7 +452,7 @@ class TransferExecutor @Inject constructor(
                 TAG,
                 "Local file empty after upload path=$relativePath (was ${local.sizeBytes} bytes) — not updating baseline",
             )
-            return ActionResult.Failed
+            return ActionResult.Failed(FailureReasons.LOCAL_EMPTIED)
         }
 
         diagnosticLogger.i(TAG, "Uploaded path=$relativePath size=${after.sizeBytes}")
@@ -383,6 +479,7 @@ class TransferExecutor @Inject constructor(
         remoteSizeBytes: Long,
         ctx: TransferContext,
         remoteEtag: String? = null,
+        remoteMtime: Long? = null,
     ): ActionResult {
         val limit = ctx.downloadSizeLimitBytes
         // Enforce limit before streaming so oversized files never count as downloads and never
@@ -396,86 +493,161 @@ class TransferExecutor @Inject constructor(
         }
 
         val remotePath = RemotePaths.join(ctx.remoteRootPath, remoteRelativePath)
-        var baselined = false
-        try {
-            diagnosticLogger.i(
-                TAG,
-                "Download start path=$relativePath remote=$remoteRelativePath size=$remoteSizeBytes",
-            )
-            val downloadResult = ctx.client.download(remotePath)
-            val remoteStream = downloadResult.getOrElse {
-                diagnosticLogger.w(TAG, "Download failed path=$relativePath: ${it.message}")
-                return ActionResult.Failed
-            }
-            var limitExceeded = false
-            val wrote = remoteStream.use { input ->
-                localFileIo.openOutputStream(ctx.localRootUri, relativePath)?.use { out ->
-                    if (limit != null) {
-                        limitExceeded = copyLimited(input, out, limit)
-                        !limitExceeded
-                    } else {
-                        input.copyTo(out)
-                        true
-                    }
-                } ?: false
-            }
-            if (!wrote || limitExceeded) {
-                // Security audit finding #3: don't leave a truncated partial file on disk.
-                localFileIo.delete(ctx.localRootUri, relativePath)
-                if (limitExceeded) {
-                    diagnosticLogger.i(TAG, "Skip download (size limit while streaming) path=$relativePath limit=$limit")
-                    return ActionResult.Skipped
-                }
-                return ActionResult.Failed
-            }
-
-            val stat = localFileIo.statOrNull(ctx.localRootUri, relativePath) ?: return ActionResult.Failed
-            diagnosticLogger.i(TAG, "Downloaded path=$relativePath size=${stat.sizeBytes}")
-            val hash = if (remoteEtag.isNullOrBlank() || stat.lastModifiedEpochMillis == 0L) {
-                localFileIo.openInputStream(ctx.localRootUri, relativePath)?.use { ContentHash.sha256(it) }
-            } else {
-                null
-            }
-            saveBaseline(
-                ctx.folderPairId,
-                relativePath,
-                stat.sizeBytes,
-                stat.lastModifiedEpochMillis,
-                etag = remoteEtag,
-                hash = hash,
-            )
-            baselined = true
-            return ActionResult.Downloaded
+        // Bytes land in a hidden sibling and replace the file only once complete: writing in
+        // place truncated the device copy first, so a failed transfer left a cut-off file.
+        val partialPath = PartialDownloads.pathFor(relativePath, remoteEtag)
+        val ifRange = HttpContentRange.ifRangeFor(remoteEtag)
+        val resumeFrom = resumeOffset(partialPath, ifRange, remoteSizeBytes, ctx)
+        diagnosticLogger.i(
+            TAG,
+            "Download start path=$relativePath remote=$remoteRelativePath size=$remoteSizeBytes resumeFrom=$resumeFrom",
+        )
+        val fetched = try {
+            fetchToPartial(remotePath, partialPath, resumeFrom, ifRange, limit, ctx)
         } catch (e: CancellationException) {
-            // Worker was stopped mid-stream: remove partial local bytes so the next pass downloads
-            // cleanly instead of treating a half-file as a local edit / conflict.
-            if (!baselined) {
-                runCatching { localFileIo.delete(ctx.localRootUri, relativePath) }
-                diagnosticLogger.i(TAG, "Removed partial download after cancel path=$relativePath")
-            }
+            // With a strong ETag the next pass continues these bytes; without one they are useless.
+            if (ifRange == null) runCatching { localFileIo.delete(ctx.localRootUri, partialPath) }
             throw e
+        }
+        val done = when (fetched) {
+            Fetch.LimitExceeded -> {
+                localFileIo.delete(ctx.localRootUri, partialPath)
+                diagnosticLogger.i(TAG, "Skip download (size limit while streaming) path=$relativePath limit=$limit")
+                return ActionResult.Skipped
+            }
+            is Fetch.Failed -> {
+                val keep = fetched.keepPartial && ifRange != null
+                if (!keep) localFileIo.delete(ctx.localRootUri, partialPath)
+                diagnosticLogger.w(TAG, "Download failed path=$relativePath: ${fetched.reason} keptPartial=$keep")
+                return ActionResult.Failed(fetched.reason)
+            }
+            is Fetch.Done -> fetched
+        }
+
+        // An appended file is checked on disk: the bytes before this attempt are not counted.
+        val onDisk = if (done.appended) {
+            localFileIo.statOrNull(ctx.localRootUri, partialPath)?.sizeBytes
+        } else {
+            done.sizeBytes
+        }
+        // The response's own length wins; a chunked reply without one is held to the PROPFIND size.
+        val expected = done.expectedBytes ?: remoteSizeBytes.takeIf { it > 0L }
+        if (onDisk == null || (expected != null && onDisk != expected)) {
+            localFileIo.delete(ctx.localRootUri, partialPath)
+            diagnosticLogger.w(TAG, "Download size mismatch path=$relativePath got=$onDisk expected=$expected")
+            return ActionResult.Failed(FailureReasons.SIZE_MISMATCH)
+        }
+        if (!localFileIo.replace(ctx.localRootUri, partialPath, relativePath)) {
+            localFileIo.delete(ctx.localRootUri, partialPath)
+            diagnosticLogger.w(TAG, "Could not move the finished download into place path=$relativePath")
+            return ActionResult.Failed(FailureReasons.LOCAL_WRITE)
+        }
+
+        val stat = localFileIo.statOrNull(ctx.localRootUri, relativePath)
+            ?: return ActionResult.Failed(FailureReasons.LOCAL_WRITE)
+        diagnosticLogger.i(
+            TAG,
+            "Downloaded path=$relativePath size=${stat.sizeBytes} resumedFrom=${if (done.appended) resumeFrom else 0L}",
+        )
+        val hash = if (remoteEtag.isNullOrBlank() || stat.lastModifiedEpochMillis == 0L) {
+            localFileIo.openInputStream(ctx.localRootUri, relativePath)?.use { ContentHash.sha256(it) }
+        } else {
+            null
+        }
+        saveBaseline(
+            ctx.folderPairId,
+            relativePath,
+            stat.sizeBytes,
+            stat.lastModifiedEpochMillis,
+            etag = remoteEtag,
+            hash = hash,
+            remoteMtime = remoteMtime,
+        )
+        return ActionResult.Downloaded
+    }
+
+    /**
+     * Where to continue a partial download: its size, when a strong ETag guards the range and
+     * the partial is shorter than the file. Anything else at that path is removed.
+     */
+    private fun resumeOffset(partialPath: String, ifRange: String?, remoteSizeBytes: Long, ctx: TransferContext): Long {
+        val partial = localFileIo.statOrNull(ctx.localRootUri, partialPath) ?: return 0L
+        if (partial.isDirectory) return 0L
+        if (ifRange != null && partial.sizeBytes in 1 until remoteSizeBytes) return partial.sizeBytes
+        localFileIo.delete(ctx.localRootUri, partialPath)
+        return 0L
+    }
+
+    /** Streams [remotePath] into [partialPath], appending when the server honours the range. */
+    private suspend fun fetchToPartial(
+        remotePath: String,
+        partialPath: String,
+        resumeFrom: Long,
+        ifRange: String?,
+        limit: Long?,
+        ctx: TransferContext,
+    ): Fetch {
+        val result = ctx.client.download(remotePath, resumeFrom, ifRange) { response ->
+            // A 200 instead of a 206 (range ignored, or the file changed) starts the file over.
+            val append = resumeFrom > 0L && response.startOffset == resumeFrom
+            if (response.startOffset != 0L && !append) {
+                throw UnusableRangeResponse("Server resumed at ${response.startOffset}, expected $resumeFrom")
+            }
+            if (append && response.etag != null && response.etag.trim() != ifRange) {
+                throw UnusableRangeResponse("ETag changed while resuming")
+            }
+            val output = try {
+                localFileIo.openOutputStream(ctx.localRootUri, partialPath, append)
+            } catch (e: Exception) {
+                throw LocalWriteException(e)
+            } ?: throw LocalWriteException(null)
+            val copied = try {
+                copyBody(response.body.throttled(ctx.bandwidth), output, limit?.minus(response.startOffset))
+            } catch (e: Throwable) {
+                runCatching { output.close() }
+                throw e
+            }
+            try {
+                output.close()
+            } catch (e: IOException) {
+                throw LocalWriteException(e)
+            }
+            if (copied < 0L) Fetch.LimitExceeded else Fetch.Done(response.startOffset + copied, append, response.totalBytes)
+        }
+        return result.getOrElse { error ->
+            val chain = generateSequence(error) { it.cause }
+            // Only a dropped connection leaves a partial that the next attempt can continue.
+            val interrupted = (error is WebDavException.NetworkError || error is WebDavException.Timeout) &&
+                chain.none { it is LocalWriteException || it is UnusableRangeResponse }
+            Fetch.Failed(FailureReasons.of(error), keepPartial = interrupted)
         }
     }
 
-    /** Copies [input] to [output] in chunks, stopping early if more than [limitBytes] is read. Returns true if the limit was exceeded. */
-    private fun copyLimited(input: InputStream, output: java.io.OutputStream, limitBytes: Long): Boolean {
+    /**
+     * Copies [input] to [output] and returns the byte count, or -1 once more than [limitBytes]
+     * arrived. A failed write is a [LocalWriteException], so it is not reported as a network error.
+     */
+    private fun copyBody(input: InputStream, output: OutputStream, limitBytes: Long?): Long {
         val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
         var total = 0L
         while (true) {
             val read = input.read(buffer)
-            if (read == -1) return false
+            if (read == -1) return total
             total += read
-            if (total > limitBytes) return true
-            output.write(buffer, 0, read)
+            if (limitBytes != null && total > limitBytes) return -1L
+            try {
+                output.write(buffer, 0, read)
+            } catch (e: IOException) {
+                throw LocalWriteException(e)
+            }
         }
     }
-
 
     private suspend fun deleteLocalFile(relativePath: String, ctx: TransferContext): ActionResult {
         val deleted = localFileIo.delete(ctx.localRootUri, relativePath)
         if (!deleted && localFileIo.statOrNull(ctx.localRootUri, relativePath) != null) {
             diagnosticLogger.w(TAG, "Local delete failed path=$relativePath")
-            return ActionResult.Failed
+            return ActionResult.Failed(FailureReasons.LOCAL_DELETE)
         }
         syncFileStateRepository.deleteForPath(ctx.folderPairId, relativePath)
         return ActionResult.DeletedLocal
@@ -485,7 +657,8 @@ class TransferExecutor @Inject constructor(
         val remotePath = RemotePaths.join(ctx.remoteRootPath, remoteRelativePath)
         val result = ctx.client.delete(remotePath)
         // A 404 here just means it's already gone remotely — treat as success either way.
-        if (result.isFailure && result.exceptionOrNull() !is WebDavException.NotFound) return ActionResult.Failed
+        val error = result.exceptionOrNull()
+        if (error != null && error !is WebDavException.NotFound) return ActionResult.Failed(FailureReasons.of(error))
         syncFileStateRepository.deleteForPath(ctx.folderPairId, relativePath)
         return ActionResult.DeletedRemote
     }
@@ -509,15 +682,13 @@ class TransferExecutor @Inject constructor(
 
         val preserved = when (losingSide) {
             // Remote wins → local's current content is the loser, back it up as a local copy first.
-            SyncAction.Side.LOCAL -> localFileIo.openInputStream(ctx.localRootUri, relativePath)?.use { input ->
-                localFileIo.openOutputStream(ctx.localRootUri, conflictCopyPath)?.use { out -> input.copyTo(out) } != null
-            } ?: false
+            SyncAction.Side.LOCAL -> preserveLocal(relativePath, conflictCopyPath, ctx)
             // Local wins → remote's current content is the loser, download it aside as a local copy first.
             SyncAction.Side.REMOTE -> preserveRemoteWithinLimit(action, conflictCopyPath, ctx)
         }
         if (!preserved) {
             diagnosticLogger.w(TAG, "Conflict preserve failed path=$relativePath")
-            return ActionResult.Failed
+            return ActionResult.Failed(FailureReasons.CONFLICT_PRESERVE)
         }
 
         val applied = when (action.winningSide) {
@@ -528,10 +699,11 @@ class TransferExecutor @Inject constructor(
                 remoteSizeBytes = action.remoteSizeBytes,
                 ctx,
                 remoteEtag = action.remoteEtag,
+                remoteMtime = action.remoteMtime,
             )
         }
         if (applied is ActionResult.Failed) {
-            return ActionResult.Failed
+            return applied
         }
 
         // Upload the preserved copy in the same pass so the next follow-up does not treat it as a
@@ -545,7 +717,22 @@ class TransferExecutor @Inject constructor(
         }
 
         diagnosticLogger.i(TAG, "Conflict resolved path=$relativePath winner=${action.winningSide} copy=$conflictCopyPath")
-        return ActionResult.ConflictResolved(action.winningSide)
+        return ActionResult.ConflictResolved(action.winningSide, conflictCopyPath)
+    }
+
+    /** Copies the losing device file aside; a half-written copy is removed. */
+    private fun preserveLocal(relativePath: String, conflictCopyPath: String, ctx: TransferContext): Boolean {
+        val input = localFileIo.openInputStream(ctx.localRootUri, relativePath) ?: return false
+        val copied = input.use { from ->
+            try {
+                localFileIo.openOutputStream(ctx.localRootUri, conflictCopyPath)?.use { to -> from.copyTo(to) } != null
+            } catch (e: IOException) {
+                diagnosticLogger.w(TAG, "Conflict copy write failed path=$conflictCopyPath: ${e.message}")
+                false
+            }
+        }
+        if (!copied) runCatching { localFileIo.delete(ctx.localRootUri, conflictCopyPath) }
+        return copied
     }
 
     private suspend fun saveBaseline(
@@ -556,6 +743,7 @@ class TransferExecutor @Inject constructor(
         etag: String? = null,
         hash: String? = null,
         isDirectory: Boolean = false,
+        remoteMtime: Long? = null,
     ) {
         syncFileStateRepository.upsert(
             SyncFileStateEntity(
@@ -566,6 +754,7 @@ class TransferExecutor @Inject constructor(
                 lastSyncedHash = hash,
                 lastSyncedEtag = etag,
                 isDirectory = isDirectory,
+                lastSyncedRemoteMtime = remoteMtime,
             ),
         )
     }
@@ -583,6 +772,7 @@ class TransferExecutor @Inject constructor(
             action.lastModifiedEpochMillis,
             etag = action.remoteEtag,
             hash = hash,
+            remoteMtime = action.remoteMtime,
         )
         return ActionResult.Remembered
     }
@@ -604,7 +794,7 @@ class TransferExecutor @Inject constructor(
         val uploaded = uploadFile(action.relativePath, action.remoteToRelativePath, ctx)
         if (uploaded != ActionResult.Uploaded) return uploaded
         val deleted = deleteRemoteFile(action.fromRelativePath, action.remoteFromRelativePath, ctx)
-        if (deleted == ActionResult.Failed) {
+        if (deleted is ActionResult.Failed) {
             diagnosticLogger.w(TAG, "Rename uploaded new path but old remote remains ${action.fromRelativePath}")
         }
         return ActionResult.Uploaded
@@ -622,21 +812,22 @@ class TransferExecutor @Inject constructor(
             return false
         }
         val remotePath = RemotePaths.join(ctx.remoteRootPath, action.remoteRelativePath)
-        val stream = ctx.client.download(remotePath).getOrNull() ?: return false
-        var exceeded = false
-        val wrote = stream.use { input ->
-            localFileIo.openOutputStream(ctx.localRootUri, conflictCopyPath)?.use { out ->
-                if (limit != null) {
-                    exceeded = copyLimited(input, out, limit)
-                    !exceeded
-                } else {
-                    input.copyTo(out)
-                    true
-                }
-            } ?: false
+        val copied = try {
+            ctx.client.download(remotePath) { response ->
+                val output = try {
+                    localFileIo.openOutputStream(ctx.localRootUri, conflictCopyPath)
+                } catch (e: Exception) {
+                    throw LocalWriteException(e)
+                } ?: throw LocalWriteException(null)
+                output.use { copyBody(response.body.throttled(ctx.bandwidth), it, limit) }
+            }
+        } catch (e: CancellationException) {
+            runCatching { localFileIo.delete(ctx.localRootUri, conflictCopyPath) }
+            throw e
         }
-        if (!wrote || exceeded) {
-            localFileIo.delete(ctx.localRootUri, conflictCopyPath)
+        if (copied.getOrNull()?.let { it >= 0L } != true) {
+            diagnosticLogger.w(TAG, "Conflict preserve download failed path=${action.relativePath}: ${copied.exceptionOrNull()?.message}")
+            runCatching { localFileIo.delete(ctx.localRootUri, conflictCopyPath) }
             return false
         }
         return true
@@ -655,6 +846,35 @@ class TransferExecutor @Inject constructor(
             }
         }
         return sizes
+    }
+
+    /**
+     * A remote delete is only planned when the server copy still matches the baseline, so the new
+     * local file is a rename of it when it matches that baseline: same mtime (a rename keeps it),
+     * or the same content hash when one was recorded.
+     */
+    private suspend fun renameCheck(
+        actions: List<SyncAction>,
+        ctx: TransferContext,
+    ): (String, String) -> Boolean {
+        val hasCandidates = actions.any { it is SyncAction.UploadFile } && actions.any { it is SyncAction.DeleteRemoteFile }
+        if (!hasCandidates) return { _, _ -> false }
+        val baseline = syncFileStateRepository.getForFolderPair(ctx.folderPairId).associateBy { it.relativePath }
+        return { uploadPath, deletedPath -> isRenameOf(uploadPath, baseline[deletedPath], ctx) }
+    }
+
+    private fun isRenameOf(uploadPath: String, previous: SyncFileStateEntity?, ctx: TransferContext): Boolean {
+        if (previous == null || previous.isDirectory) return false
+        val local = localFileIo.statOrNull(ctx.localRootUri, uploadPath) ?: return false
+        if (local.sizeBytes != previous.lastSyncedSize) return false
+        val localMtime = local.lastModifiedEpochMillis
+        if (localMtime > 0L && previous.lastSyncedMtime > 0L &&
+            kotlin.math.abs(localMtime - previous.lastSyncedMtime) <= RENAME_MTIME_TOLERANCE_MS
+        ) {
+            return true
+        }
+        val hash = previous.lastSyncedHash ?: return false
+        return localFileIo.openInputStream(ctx.localRootUri, uploadPath)?.use { ContentHash.sha256(it) } == hash
     }
 
     private fun remoteSizes(actions: List<SyncAction>): Map<String, Long> {
@@ -695,7 +915,7 @@ class TransferExecutor @Inject constructor(
                     syncProgress.recordDownloaded()
                 }
             }
-            ActionResult.Skipped, ActionResult.Remembered, ActionResult.Failed -> Unit
+            ActionResult.Skipped, ActionResult.Remembered, is ActionResult.Failed -> Unit
         }
     }
 
@@ -767,5 +987,7 @@ class TransferExecutor @Inject constructor(
         const val DEFAULT_COPY_BUFFER_SIZE = 8192
         const val LARGE_FILE_BYTES = 2L * 1024 * 1024 // 2 MiB
         const val HEAVY_BATCH_BYTES = 32L * 1024 * 1024 // 32 MiB total
+        /** Same tolerance as change detection in SyncMethodStrategy. */
+        const val RENAME_MTIME_TOLERANCE_MS = 2000L
     }
 }

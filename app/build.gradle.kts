@@ -7,6 +7,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.dagger.hilt.android")
     id("com.google.devtools.ksp")
+    id("com.mikepenz.aboutlibraries.plugin.android")
 }
 
 // Release signing. keystore.properties holds the non-secret pointers only:
@@ -57,14 +58,19 @@ if (signingStoreFile != null && !signingConfigured) {
 
 android {
     namespace = "org.vovchenko.webdavsync"
-    compileSdk = 37
+    // Compose 1.13 requires compiling against API 37.1 or later.
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "org.vovchenko.webdavsync"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "1.3.1"
+        versionCode = 22
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -84,6 +90,7 @@ android {
             // Security audit finding #15: obfuscate/shrink the release build (was previously
             // shipped unobfuscated). Verified with a real `./gradlew assembleRelease` afterward.
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (signingConfigured) {
                 signingConfig = signingConfigs.getByName("release")
@@ -113,7 +120,7 @@ android {
 }
 
 kotlin {
-    // dav4jvm 5.0.0 is class-file 65 (Java 21). The compiler and unit tests run on 21
+    // dav4jvm 6.0.1 is class-file 65 (Java 21). The compiler and unit tests run on 21
     // so they can load it. App sources still emit JVM 17 bytecode.
     jvmToolchain(21)
     compilerOptions {
@@ -129,6 +136,14 @@ tasks.withType<Test>().configureEach {
 
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+// Settings → About → Open-source licenses. dav4jvm is a rewritten local jar with no POM, so its
+// entry and the MPL-2.0 text come from config/aboutlibraries.
+aboutLibraries {
+    collect {
+        configPath = file("config/aboutlibraries")
+    }
 }
 
 // The UnifiedPush connector depends on the JVM `tink`. Credentials use tink-android
@@ -170,22 +185,23 @@ val stripDav4jvmFactories = tasks.register("stripDav4jvmFactories") {
 }
 
 dependencies {
-    implementation("com.google.android.material:material:1.14.0")
-    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.navigation:navigation-compose:2.10.2")
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
-    implementation("com.google.dagger:hilt-android:2.60.1")
-    ksp("com.google.dagger:hilt-android-compiler:2.60.1")
-    implementation("androidx.hilt:hilt-navigation-compose:1.4.0")
+    implementation("com.google.dagger:hilt-android:2.61")
+    ksp("com.google.dagger:hilt-android-compiler:2.61")
+    // Hilt 2.61 ships kotlin-metadata-jvm 2.3, which cannot read Kotlin 2.5 class metadata.
+    ksp("org.jetbrains.kotlin:kotlin-metadata-jvm:2.5.0")
+    implementation("androidx.hilt:hilt-lifecycle-viewmodel-compose:1.4.0")
 
     implementation("androidx.room:room-runtime:2.8.5")
     implementation("androidx.room:room-ktx:2.8.5")
@@ -199,27 +215,31 @@ dependencies {
     // Built-in "Google Play (FCM)" push service: FOSS, no Firebase SDK; works only where Play services exist.
     implementation("org.unifiedpush.android:embedded-fcm-distributor:3.1.0")
 
-    // OkHttp 5.5.0 is the engine. The redirect and PUT-replay checks passed on it.
+    // OkHttp 5.5.1 is the engine. The redirect and PUT-replay checks passed on it.
     // Do not add OkHttp 4 beside it.
-    implementation("com.squareup.okhttp3:okhttp:5.5.0")
-    implementation("io.ktor:ktor-client-core:3.6.0")
-    implementation("io.ktor:ktor-client-okhttp:3.6.0")
-    implementation("io.ktor:ktor-client-auth:3.6.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("io.ktor:ktor-client-core:3.6.3")
+    implementation("io.ktor:ktor-client-okhttp:3.6.3")
+    implementation("io.ktor:ktor-client-auth:3.6.3")
     // The published jar is rewritten by stripDav4jvmFactories. Its transitives are declared
     // here so they stay in Gradle's conflict resolution instead of arriving as a second copy.
-    add("dav4jvmUpstream", "com.github.bitfireAT:dav4jvm:5.0.0") {
+    // spotbugs-annotations (LGPL-2.1, annotations only) is deliberately left out of the APK.
+    add("dav4jvmUpstream", "com.github.bitfireAT:dav4jvm:6.0.1") {
         exclude(group = "org.ogce", module = "xpp3")
         exclude(group = "xpp3", module = "xpp3")
     }
     implementation(files(strippedDav4jvmJar).builtBy(stripDav4jvmFactories))
-    implementation("com.google.guava:guava:33.7.2-jre")
-    implementation("io.ktor:ktor-client-encoding:3.6.0")
+    implementation("com.google.guava:guava:33.8.0-jre")
+    implementation("io.ktor:ktor-client-encoding:3.6.3")
 
     implementation("androidx.documentfile:documentfile:1.1.0")
 
     implementation("androidx.work:work-runtime-ktx:2.12.0")
     implementation("androidx.hilt:hilt-work:1.4.0")
     ksp("androidx.hilt:hilt-compiler:1.4.0")
+
+    // Settings → About → Open-source licenses; the list is generated at build time.
+    implementation("com.mikepenz:aboutlibraries-compose-m3:15.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
@@ -229,12 +249,12 @@ dependencies {
     testImplementation("androidx.work:work-testing:2.12.0")
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
-    testImplementation("com.squareup.okhttp3:mockwebserver3:5.5.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver3:5.5.1")
 
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

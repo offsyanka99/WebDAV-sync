@@ -4,22 +4,26 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.vovchenko.webdavsync.data.model.ConflictPolicy
+import org.vovchenko.webdavsync.data.model.SyncFileEventKind
 import java.io.File
 
 /**
- * Builds a v4 database from the exported `4.json`, then lets Room open it at v5. Room validates
- * every table against the v5 schema after [AppDatabase.MIGRATION_4_5] and throws on any drift.
- * (MigrationTestHelper cannot see test assets under Robolectric.)
+ * Builds an old database from its exported schema JSON, then lets Room open it at the current
+ * version. Room validates every table against the new schema after the migration and throws on
+ * any drift. (MigrationTestHelper cannot see test assets under Robolectric.)
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -34,7 +38,7 @@ class AppDatabaseMigrationTest {
 
     @Test
     fun `migrate 4 to 5 keeps rows and adds push tables`() = runTest {
-        createVersion4 { db ->
+        createVersion(4) { db ->
             db.execSQL("INSERT INTO webdav_accounts (id, displayName, baseUrl) VALUES (1, 'Cloud', 'https://example.com/dav/')")
             db.execSQL(
                 "INSERT INTO folder_pairs (id, accountId, name, remoteFolderPath, localFolderUri, syncMethod, " +
@@ -44,7 +48,7 @@ class AppDatabaseMigrationTest {
         }
 
         val room = Room.databaseBuilder(context, AppDatabase::class.java, TEST_DB)
-            .addMigrations(AppDatabase.MIGRATION_4_5)
+            .addMigrations(AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6)
             .allowMainThreadQueries()
             .build()
         try {
@@ -67,8 +71,60 @@ class AppDatabaseMigrationTest {
         }
     }
 
-    private fun createVersion4(seed: (SQLiteDatabase) -> Unit) {
-        val schema = JSONObject(File(SCHEMA_DIR, "4.json").readText()).getJSONObject("database")
+    @Test
+    fun `migrate 5 to 6 keeps existing pairs confirmed with their old filters`() = runTest {
+        createVersion(5) { db ->
+            db.execSQL("INSERT INTO webdav_accounts (id, displayName, baseUrl) VALUES (1, 'Cloud', 'https://example.com/dav/')")
+            db.execSQL(
+                "INSERT INTO folder_pairs (id, accountId, name, remoteFolderPath, localFolderUri, syncMethod, " +
+                    "excludeHiddenFiles, excludedSubfolders, deleteEmptyFolders, instantUpload, enabled) " +
+                    "VALUES (7, 1, 'Photos', 'Photos', 'content://photos', 'TWO_WAY', 1, '', 0, 0, 1)",
+            )
+            db.execSQL(
+                "INSERT INTO sync_file_state (folderPairId, relativePath, lastSyncedMtime, lastSyncedSize, isDirectory) " +
+                    "VALUES (7, 'a.jpg', 10, 20, 0)",
+            )
+        }
+
+        val room = Room.databaseBuilder(context, AppDatabase::class.java, TEST_DB)
+            .addMigrations(AppDatabase.MIGRATION_5_6)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val pair = room.folderPairDao().getEnabled().single()
+            assertTrue(pair.firstSyncConfirmed)
+            assertTrue(pair.ignoredFileNames.isEmpty())
+            assertEquals(ConflictPolicy.NEWER_WINS, pair.conflictPolicy)
+            val row = room.syncFileStateDao().getForPath(7, "a.jpg")
+            assertEquals(20L, row?.lastSyncedSize)
+            assertNull(row?.lastSyncedRemoteMtime)
+
+            room.syncFileEventDao().insertAll(
+                listOf(SyncFileEventEntity(folderPairId = 7, timestamp = 1, kind = SyncFileEventKind.FAILED, relativePath = "a.jpg")),
+            )
+            assertEquals("a.jpg", room.syncFileEventDao().observeAll().first().single().relativePath)
+            room.syncPreviewDao().upsert(
+                SyncPreviewEntity(
+                    folderPairId = 7, createdAt = 1, uploads = 1, downloads = 0, deviceDeletes = 0,
+                    cloudDeletes = 0, conflicts = 0, uploadBytes = 20, downloadBytes = 0,
+                    samplePaths = listOf(PreviewChange.UPLOAD.encode("a.jpg")),
+                ),
+            )
+            assertEquals(1, room.syncPreviewDao().observeAll().first().single().uploads)
+        } finally {
+            room.close()
+        }
+    }
+
+    @Test
+    fun `new pairs start unconfirmed with the default ignore list`() {
+        val pair = FolderPairEntity(accountId = 1, name = "n", remoteFolderPath = "r", localFolderUri = "l")
+        assertFalse(pair.firstSyncConfirmed)
+        assertEquals(FolderPairEntity.DEFAULT_IGNORED_FILE_NAMES, pair.ignoredFileNames)
+    }
+
+    private fun createVersion(version: Int, seed: (SQLiteDatabase) -> Unit) {
+        val schema = JSONObject(File(SCHEMA_DIR, "$version.json").readText()).getJSONObject("database")
         val file = context.getDatabasePath(TEST_DB).apply { parentFile?.mkdirs() }
         SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
             val entities = schema.getJSONArray("entities")
@@ -83,7 +139,7 @@ class AppDatabaseMigrationTest {
             }
             val setup = schema.getJSONArray("setupQueries")
             for (i in 0 until setup.length()) db.execSQL(setup.getString(i))
-            db.version = 4
+            db.version = version
             seed(db)
         }
     }

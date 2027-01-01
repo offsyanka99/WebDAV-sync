@@ -108,6 +108,22 @@ class DavTransferTest {
     }
 
     @Test
+    fun `DELETE status codes map to typed errors`() = runBlocking {
+        // A 404 on DELETE means the file is already gone; the executor counts NotFound as done.
+        server.enqueue(MockResponse.Builder().code(404).build())
+        val missing = client.delete("gone.txt").exceptionOrNull()
+        assertTrue(missing.toString(), missing is WebDavException.NotFound)
+
+        server.enqueue(MockResponse.Builder().code(403).build())
+        val forbidden = client.delete("locked.txt").exceptionOrNull()
+        assertTrue(forbidden.toString(), forbidden is WebDavException.AuthenticationFailed)
+
+        server.enqueue(MockResponse.Builder().code(507).build())
+        val full = client.delete("big.txt").exceptionOrNull()
+        assertEquals(507, (full as WebDavException.ServerError).httpCode)
+    }
+
+    @Test
     fun `quota sentinels and an omitted property are missing`() = runBlocking {
         server.enqueue(quotaResponse("-3", "10"))
         val negative = client.getQuota().getOrThrow()

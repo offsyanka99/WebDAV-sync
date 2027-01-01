@@ -7,7 +7,7 @@ pluginManagement {
 }
 
 plugins {
-    // Provisions JDK 21 for the compiler and unit tests. dav4jvm 5.0.0 is class-file 65.
+    // Provisions JDK 21 for the compiler and unit tests. dav4jvm 6.0.1 is class-file 65.
     // App sources still emit JVM 17 bytecode.
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }

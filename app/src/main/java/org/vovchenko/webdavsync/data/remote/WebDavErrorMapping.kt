@@ -1,5 +1,6 @@
 package org.vovchenko.webdavsync.data.remote
 
+import at.bitfire.dav4jvm.ktor.exception.HttpException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,6 +19,11 @@ internal fun Throwable.toWebDavException(): WebDavException = when (this) {
     is SSLException -> WebDavException.CertificateUntrusted(this)
     is SocketTimeoutException -> WebDavException.Timeout(this)
     is UnknownHostException, is ConnectException -> WebDavException.NetworkError(this)
+    // dav4jvm's HTTP errors are not IOExceptions. Without this branch a DELETE of a file that is
+    // already gone (404) or a rejected sign-in (401) surfaced as Unknown.
+    is HttpException -> statusCode?.let { code -> toServerOrAuthError(code, this) } ?: WebDavException.Unknown(this)
+    // Its message may name a status code ("206 …"); it is a protocol problem, not that status.
+    is UnusableRangeResponse -> WebDavException.Unknown(this)
     is IOException -> httpCodeFromMessage(message)?.let { code -> toServerOrAuthError(code, this) }
         ?: WebDavException.NetworkError(this)
     else -> WebDavException.Unknown(this)

@@ -4,7 +4,7 @@ import org.vovchenko.webdavsync.domain.model.SyncAction
 
 /**
  * Orders file actions so a rename cannot delete the only remaining copy first,
- * and turns a unique size match into a remote MOVE.
+ * and turns a unique size match into a remote MOVE when the content is shown to be the same.
  */
 object TransferPlanner {
     data class GuardedDelete(
@@ -18,10 +18,16 @@ object TransferPlanner {
         val guardedDeletes: List<GuardedDelete>,
     )
 
+    /**
+     * @param isRenameOf true when the local file at the upload path has the content last synced
+     *   at the deleted path. A size match alone is not enough: a MOVE replaces the upload, so a
+     *   different file of the same size would leave the old bytes on the server under the new name.
+     */
     fun plan(
         fileActions: List<SyncAction>,
         localSizes: Map<String, Long>,
         remoteSizes: Map<String, Long>,
+        isRenameOf: (uploadPath: String, deletedPath: String) -> Boolean,
     ): Plan {
         val uploads = fileActions.filterIsInstance<SyncAction.UploadFile>()
         val downloads = fileActions.filterIsInstance<SyncAction.DownloadFile>()
@@ -39,6 +45,7 @@ object TransferPlanner {
         for ((size, uploadPath) in uploadBySize) {
             val deletePath = remoteDeleteBySize[size] ?: continue
             if (size < 0L) continue
+            if (!isRenameOf(uploadPath, deletePath)) continue
             val upload = uploads.first { it.relativePath == uploadPath }
             val delete = remoteDeletes.first { it.relativePath == deletePath }
             moves += SyncAction.MoveRemote(

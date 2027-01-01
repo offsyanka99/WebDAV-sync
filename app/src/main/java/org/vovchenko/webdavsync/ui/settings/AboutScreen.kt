@@ -1,7 +1,9 @@
 package org.vovchenko.webdavsync.ui.settings
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -30,11 +32,13 @@ import org.vovchenko.webdavsync.ui.components.AppScaffold
 import org.vovchenko.webdavsync.ui.components.WebDavSyncTitle
 
 private const val CONTACT_EMAIL = "hummersoft@mailbox.org"
+private const val NO_EMAIL_APP = "No email app installed. Write to $CONTACT_EMAIL"
 
 @Composable
 fun AboutScreen(
     modifier: Modifier = Modifier,
     onBack: () -> Unit,
+    onOpenLicenses: () -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -80,11 +84,18 @@ fun AboutScreen(
             TextButton(
                 onClick = {
                     val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$CONTACT_EMAIL"))
-                    context.startActivity(intent)
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(context, NO_EMAIL_APP, Toast.LENGTH_LONG).show()
+                    }
                 },
                 modifier = Modifier.padding(top = 8.dp),
             ) {
                 Text(CONTACT_EMAIL)
+            }
+            TextButton(onClick = onOpenLicenses) {
+                Text("Open-source licenses")
             }
         }
     }

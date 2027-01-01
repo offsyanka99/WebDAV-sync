@@ -50,6 +50,7 @@ import org.vovchenko.webdavsync.ui.navigation.TabLeaveInterceptor
 import org.vovchenko.webdavsync.ui.overview.OverviewScreen
 import org.vovchenko.webdavsync.ui.settings.AboutScreen
 import org.vovchenko.webdavsync.ui.settings.BackupRestoreScreen
+import org.vovchenko.webdavsync.ui.settings.LicensesScreen
 import org.vovchenko.webdavsync.ui.settings.SettingsMenuScreen
 import org.vovchenko.webdavsync.ui.settings.SynchronizationSettingsScreen
 import org.vovchenko.webdavsync.ui.settings.SystemSettingsScreen
@@ -212,7 +213,13 @@ private fun WebDavSyncAppContent(
                 BackupRestoreScreen(onBack = { navController.popBackStack() })
             }
             composable("settings/about") {
-                AboutScreen(onBack = { navController.popBackStack() })
+                AboutScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenLicenses = { navController.navigate("settings/licenses") },
+                )
+            }
+            composable("settings/licenses") {
+                LicensesScreen(onBack = { navController.popBackStack() })
             }
         }
     }

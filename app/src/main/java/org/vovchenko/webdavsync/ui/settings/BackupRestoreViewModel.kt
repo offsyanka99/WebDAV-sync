@@ -16,6 +16,7 @@ import org.json.JSONObject
 import org.vovchenko.webdavsync.data.local.FolderPairEntity
 import org.vovchenko.webdavsync.data.local.saf.SafFolderAccess
 import org.vovchenko.webdavsync.data.local.settings.AppSettings
+import org.vovchenko.webdavsync.data.model.ConflictPolicy
 import org.vovchenko.webdavsync.data.model.SyncMethod
 import org.vovchenko.webdavsync.data.remote.WebDavPathSafety
 import org.vovchenko.webdavsync.domain.sync.BaseUrlNormalizer
@@ -172,6 +173,7 @@ internal fun AppSettings.toJson(): JSONObject = JSONObject().apply {
     put("syncEvenWhenBatteryLow", syncEvenWhenBatteryLow)
     put("retryAttempts", retryAttempts)
     put("retryWaitMinutes", retryWaitMinutes)
+    put("transferSpeedLimitKBps", transferSpeedLimitKBps)
     put("batteryOptimizationDisabled", batteryOptimizationDisabled)
     put("autoStartOnBoot", autoStartOnBoot)
     put("diagnosticLogEnabled", diagnosticLogEnabled)
@@ -191,13 +193,14 @@ internal fun JSONObject.toAppSettings(current: AppSettings): AppSettings = curre
     syncEvenWhenBatteryLow = optBoolean("syncEvenWhenBatteryLow", current.syncEvenWhenBatteryLow),
     retryAttempts = optInt("retryAttempts", current.retryAttempts),
     retryWaitMinutes = optInt("retryWaitMinutes", current.retryWaitMinutes),
+    transferSpeedLimitKBps = optInt("transferSpeedLimitKBps", current.transferSpeedLimitKBps),
     batteryOptimizationDisabled = optBoolean("batteryOptimizationDisabled", current.batteryOptimizationDisabled),
     autoStartOnBoot = optBoolean("autoStartOnBoot", current.autoStartOnBoot),
     diagnosticLogEnabled = optBoolean("diagnosticLogEnabled", current.diagnosticLogEnabled),
     instantDownloadEnabled = optBoolean("instantDownloadEnabled", current.instantDownloadEnabled),
 )
 
-private fun FolderPairEntity.toJson(accountDisplayName: String?, accountBaseUrl: String?): JSONObject = JSONObject().apply {
+internal fun FolderPairEntity.toJson(accountDisplayName: String?, accountBaseUrl: String?): JSONObject = JSONObject().apply {
     put("name", name)
     put("accountDisplayName", accountDisplayName ?: JSONObject.NULL)
     put("accountBaseUrl", accountBaseUrl ?: JSONObject.NULL)
@@ -206,14 +209,28 @@ private fun FolderPairEntity.toJson(accountDisplayName: String?, accountBaseUrl:
     put("syncMethod", syncMethod.name)
     put("excludeHiddenFiles", excludeHiddenFiles)
     put("excludedSubfolders", JSONArray(excludedSubfolders))
+    put("ignoredFileNames", JSONArray(ignoredFileNames))
+    put("conflictPolicy", conflictPolicy.name)
     put("deleteEmptyFolders", deleteEmptyFolders)
     put("instantUpload", instantUpload)
     put("enabled", enabled)
 }
 
-private fun JSONObject.toFolderPairEntity(accountId: Long): FolderPairEntity {
+internal fun JSONObject.toFolderPairEntity(accountId: Long): FolderPairEntity {
     val excluded = optJSONArray("excludedSubfolders")
     val excludedList = if (excluded != null) List(excluded.length()) { excluded.getString(it) } else emptyList()
+    // Backups from before 1.4 have no list; a restored pair is new, so it gets the new-pair defaults.
+    // A backup file is user input: apply the editor's rules (no blanks, no folders, no duplicates).
+    val ignored = optJSONArray("ignoredFileNames")
+    val ignoredList = if (ignored != null) {
+        List(ignored.length()) { ignored.optString(it).trim() }
+            .filter { it.isNotEmpty() && '/' !in it }
+            .distinctBy { it.lowercase() }
+    } else {
+        FolderPairEntity.DEFAULT_IGNORED_FILE_NAMES
+    }
+    val policy = ConflictPolicy.entries.firstOrNull { it.name == optString("conflictPolicy") }
+    // firstSyncConfirmed is not restored: a restored pair has no baseline, so its first pass is new.
     return FolderPairEntity(
         accountId = accountId,
         name = getString("name"),
@@ -222,6 +239,8 @@ private fun JSONObject.toFolderPairEntity(accountId: Long): FolderPairEntity {
         syncMethod = runCatching { SyncMethod.valueOf(getString("syncMethod")) }.getOrDefault(SyncMethod.TWO_WAY),
         excludeHiddenFiles = optBoolean("excludeHiddenFiles", true),
         excludedSubfolders = excludedList,
+        ignoredFileNames = ignoredList,
+        conflictPolicy = policy ?: ConflictPolicy.NEWER_WINS,
         deleteEmptyFolders = optBoolean("deleteEmptyFolders", false),
         instantUpload = optBoolean("instantUpload", false),
         enabled = optBoolean("enabled", true),

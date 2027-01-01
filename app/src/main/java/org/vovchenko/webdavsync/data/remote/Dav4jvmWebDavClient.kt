@@ -18,6 +18,7 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.Url
@@ -28,17 +29,10 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.jvm.javaio.toByteReadChannel
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.utils.io.readBuffer
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.io.readByteArray
-import java.io.FilterInputStream
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
-import java.util.concurrent.atomic.AtomicReference
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.vovchenko.webdavsync.data.remote.push.PushCapability
 import org.vovchenko.webdavsync.data.remote.push.PushDontNotify
@@ -121,38 +115,40 @@ class Dav4jvmWebDavClient(
             }
         }
 
-    override suspend fun download(remotePath: String): Result<InputStream> = runCatchingWebDav {
+    override suspend fun <T> download(
+        remotePath: String,
+        offset: Long,
+        ifRange: String?,
+        consume: suspend (DownloadResponse) -> T,
+    ): Result<T> = runCatchingWebDav {
         val url = resolve(remotePath, asCollection = false)
-        val client = accountHttp()
-        val pipeIn = PipedInputStream(DOWNLOAD_PIPE_BYTES)
-        val pipeOut = PipedOutputStream(pipeIn)
-        val failure = AtomicReference<Throwable>()
-        val parent = client.coroutineContext[Job]
-        val job = CoroutineScope(Dispatchers.IO + SupervisorJob(parent)).launch {
-            try {
-                DavResource(client, Url(url)).get { response ->
-                    response.bodyAsChannel().toInputStream().use { input -> input.copyTo(pipeOut) }
-                }
-            } catch (thrown: Throwable) {
-                failure.set(thrown)
-                throw thrown
-            } finally {
-                pipeOut.close()
+        val rangeHeaders = if (offset > 0) {
+            Headers.build {
+                append(HttpHeaders.Range, "bytes=$offset-")
+                ifRange?.let { append(HttpHeaders.IfRange, it) }
             }
+        } else {
+            null
         }
-        object : FilterInputStream(pipeIn) {
-            override fun read(): Int = checkFailure(super.read())
-            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-                checkFailure(super.read(buffer, offset, length))
-
-            private fun checkFailure(count: Int): Int {
-                failure.get()?.let { throw java.io.IOException(it) }
-                return count
+        // get() follows redirects and fails on any non-2xx status before the callback runs.
+        DavResource(accountHttp(), Url(url)).get(rangeHeaders) { response ->
+            val range = if (response.status.value == 206) {
+                HttpContentRange.parse(response.headers[HttpHeaders.ContentRange])
+                    ?: throw UnusableRangeResponse("206 without a usable Content-Range")
+            } else {
+                null
             }
-
-            override fun close() {
-                job.cancel()
-                super.close()
+            withContext(Dispatchers.IO) {
+                response.bodyAsChannel().toInputStream().use { body ->
+                    consume(
+                        DownloadResponse(
+                            body = body,
+                            startOffset = range?.first ?: 0L,
+                            totalBytes = range?.total ?: response.headers[HttpHeaders.ContentLength]?.toLongOrNull(),
+                            etag = response.headers[HttpHeaders.ETag],
+                        ),
+                    )
+                }
             }
         }
     }
@@ -340,7 +336,6 @@ class Dav4jvmWebDavClient(
     private fun Long?.knownQuota(): Long? = this?.takeIf { it >= 0L }
 
     private companion object {
-        const val DOWNLOAD_PIPE_BYTES = 64 * 1024
         /** Renew soon when the server omits or garbles `Expires`. */
         const val MISSING_EXPIRES_FALLBACK_MS = 24L * 60 * 60 * 1000
     }

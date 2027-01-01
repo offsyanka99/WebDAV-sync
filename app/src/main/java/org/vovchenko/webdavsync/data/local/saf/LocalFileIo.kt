@@ -57,13 +57,48 @@ class LocalFileIo @Inject constructor(
         return context.contentResolver.openInputStream(file.uri)
     }
 
-    /** Opens a truncating output stream for [relativePath], creating parent dirs and the file as needed. */
-    fun openOutputStream(rootUri: Uri, relativePath: String): OutputStream? {
+    /**
+     * Opens [relativePath] for writing, creating parent dirs and the file as needed. Truncates
+     * unless [append] is set.
+     */
+    fun openOutputStream(rootUri: Uri, relativePath: String, append: Boolean = false): OutputStream? {
         val parentPath = relativePath.substringBeforeLast('/', missingDelimiterValue = "")
         val fileName = relativePath.substringAfterLast('/')
         val parent = if (parentPath.isEmpty()) root(rootUri) else ensureDirectory(rootUri, parentPath)
         val target = parent?.let { resolveOrCreateFile(it, fileName) } ?: return null
-        return context.contentResolver.openOutputStream(target.uri, "wt")
+        return context.contentResolver.openOutputStream(target.uri, if (append) "wa" else "wt")
+    }
+
+    /**
+     * Puts the finished file at [sourcePath] in place of [targetPath] (same folder). SAF has no
+     * atomic replace, so the old target is deleted and the source renamed; a provider that cannot
+     * rename gets a copy instead. Returns false when nothing was written; [sourcePath] stays then.
+     */
+    fun replace(rootUri: Uri, sourcePath: String, targetPath: String): Boolean {
+        val source = find(rootUri, sourcePath) ?: return false
+        val parentPath = targetPath.substringBeforeLast('/', missingDelimiterValue = "")
+        val parent = (if (parentPath.isEmpty()) root(rootUri) else find(rootUri, parentPath)) ?: return false
+        val targetName = targetPath.substringAfterLast('/')
+        val existing = parent.findFile(targetName)
+        if (existing != null) {
+            if (existing.isDirectory) return false
+            if (!existing.delete()) return copyOnto(source, parent, targetName)
+        }
+        if (!source.renameTo(targetName)) return copyOnto(source, parent, targetName)
+        // A provider that still saw a file with that name picked another one, e.g. "a (1).txt".
+        return source.name == targetName || copyOnto(source, parent, targetName)
+    }
+
+    private fun copyOnto(source: DocumentFile, parent: DocumentFile, targetName: String): Boolean {
+        val target = resolveOrCreateFile(parent, targetName) ?: return false
+        val resolver = context.contentResolver
+        val input = resolver.openInputStream(source.uri) ?: return false
+        input.use { from ->
+            val output = resolver.openOutputStream(target.uri, "wt") ?: return false
+            output.use { to -> from.copyTo(to) }
+        }
+        source.delete()
+        return true
     }
 
     /**

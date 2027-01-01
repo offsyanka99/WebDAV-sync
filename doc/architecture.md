@@ -1,9 +1,9 @@
 # WebDAV-sync architecture
 
 **App:** `org.vovchenko.webdavsync`  
-**Version documented:** 1.3.1 (`versionCode` 20)  
+**Version documented:** 1.4.1 (`versionCode` 22)  
 **Platform:** Android 8.0+ (minSdk 26, compileSdk 37, targetSdk 36)  
-**Date:** 2026-11-27
+**Date:** 2027-01-01
 
 This document describes the app as it is implemented in `app/src`. It is the map of processes, data, and the sync pipeline. Defects and recommended changes are recorded separately in `doc/review.md` (kept out of version control).
 
@@ -49,17 +49,17 @@ flowchart LR
 
 | Concern | Choice |
 |---|---|
-| Language / JDK | Kotlin. App sources emit JVM 17. The compiler and unit tests run on a JDK 21 toolchain, because dav4jvm 5.0.0 is Java 21 bytecode |
-| UI | Jetpack Compose, Material 3, Navigation Compose |
-| DI | Hilt 2.60 (`@HiltAndroidApp`, `@HiltViewModel`, `@HiltWorker`) |
-| Database | Room 2.8 (SQLite), schema version 5, schema JSON under `app/schemas` |
+| Language / JDK | Kotlin 2.5. App sources emit JVM 17. The compiler and unit tests run on a JDK 21 toolchain, because dav4jvm 6.0.1 is Java 21 bytecode |
+| UI | Jetpack Compose, Material 3, Navigation Compose. The window theme is the framework `android:Theme.Material.NoActionBar` (no Material Components library). AboutLibraries 15.3.0 generates the licenses screen at build time |
+| DI | Hilt 2.61 (`@HiltAndroidApp`, `@HiltViewModel`, `@HiltWorker`), `hilt-lifecycle-viewmodel-compose` for `hiltViewModel()` |
+| Database | Room 2.8 (SQLite), schema version 6, schema JSON under `app/schemas` |
 | Settings | DataStore Preferences (`settings`) |
 | Secrets | Tink AES-256-GCM in `webdav_credentials_v2`, key wrapped by the Android Keystore (`tink-android` 1.24.0). An older `webdav_credentials` file is copied once, then removed |
 | Push | UnifiedPush connector 3.3.6 (Web Push RFC 8030/8291/8292) plus `embedded-fcm-distributor` 3.1.0 (FOSS, no Firebase SDK; talks to Google Play services over IPC, endpoints on `fcm.googleapis.com`, VAPID required). The connector's `tink` dependency is substituted with `tink-android` in `app/build.gradle.kts` |
 | Background work | WorkManager 2.12, foreground service type `dataSync` |
-| HTTP / WebDAV | OkHttp 5.5.0 through Ktor 3.6.0 (`ktor-client-okhttp`), dav4jvm 5.0.0. Basic and Digest are Ktor auth. Guava 33.7.2-jre comes with dav4jvm |
+| HTTP / WebDAV | OkHttp 5.5.1 through Ktor 3.6.3 (`ktor-client-okhttp`), dav4jvm 6.0.1. Basic and Digest are Ktor auth. Guava 33.8.0-jre comes with dav4jvm |
 | Local files | SAF `DocumentFile` only. No `MANAGE_EXTERNAL_STORAGE` |
-| Release build | R8 minify + optimize, optional signing: `keystore.properties` holds `storeFile` / `keyAlias`, passwords come from `WEBDAV_SYNC_*_PASSWORD_FILE` |
+| Release build | R8 minify + optimize, resource shrinking. `keystore.properties` holds `storeFile` / `keyAlias`. Passwords come from `WEBDAV_SYNC_*_PASSWORD_FILE` |
 
 Root Gradle plugins live in `build.gradle.kts`. The app module is `app/build.gradle.kts`. Release APK name: `WebDAV-sync-{versionName}.apk`.
 
@@ -73,17 +73,18 @@ app/src/main/java/org/vovchenko/webdavsync/
   ui/                       screens, ViewModels, theme, shared components
   domain/model/             SyncAction, SyncOutcome
   domain/sync/              engine, diff, transfer, policies, overview metrics
-  data/model/               SyncMethod, AuthScheme, SyncEventType
+  data/model/               SyncMethod, AuthScheme, ConflictPolicy, SyncFileEventKind, SyncEventType
   data/local/               Room entities/DAOs, SAF, settings, credentials, diagnostics
   data/remote/              WebDavClient, Dav4jvmWebDavClient, Ktor account client, auth, TLS, path checks
   data/remote/push/         WebDAV-Push XML, header validation, Push-Dont-Notify, same-origin
   data/local/push/          push registration and endpoint tables
-  data/repository/          account, folder pair, baseline, logs, connection, settings, push
+  data/repository/          account, folder pair, baseline, logs, file events, previews, connection, settings, push
   push/                     WebDAV-Push: planner, manager, event handler, coordinator, service, status
   sync/worker/              SyncWorker, scheduler, boot receiver, content watch, push workers
   sync/control/             single-flight session, pause/cancel, live progress
   sync/service/             foreground notification
   widget/                   4×1 home-screen widget
+  shortcut/                 pinned per-pair sync shortcuts
   util/                     network status, relative path join
 ```
 
@@ -107,6 +108,7 @@ Manifest components:
 | `BootCompletedReceiver` | yes, `BOOT_COMPLETED` only | If “Auto-start after reboot” is on, reschedules periodic work |
 | `SyncActionReceiver` | no | Pause / resume / cancel from the sync notification |
 | `SyncWidgetProvider` | yes | App widget update and `ACTION_SYNC_NOW` |
+| `SyncShortcutActivity` | no, `Theme.NoDisplay` | Target of a pinned per-pair shortcut (`FolderShortcuts`, id `sync_pair_{id}`). Launchers start pinned shortcuts as this app, so other apps cannot reach it. Enqueues `enqueueImmediateSync(pairId)`, shows a toast, and finishes. A shortcut of a deleted pair is disabled |
 | `SystemForegroundService` | merged | `foregroundServiceType=dataSync` while a pass is on the network |
 | `FileProvider` | no | Shares only `files/diagnostics/` |
 | `WebDavPushService` | no | UnifiedPush events (`PUSH_EVENT`), bound only by the connector inside the app |
@@ -131,14 +133,14 @@ One activity, Compose Navigation. Bottom tabs:
 | Route | Screen |
 |---|---|
 | `overview` | Last sync, duration, status, recent changes, quota, Sync button |
-| `folders` | Folder pairs, enable switch, add/edit/delete |
+| `folders` | Folder pairs, enable switch, add/edit/delete, first-sync review, last failed files and conflicts, pin a per-pair shortcut |
 | `settings` | Menu into sync settings, system settings, backup, about, accounts |
 
-Other routes: `folders/add`, `folders/edit/{folderPairId}`, `accounts`, `accounts/add`, `settings/sync`, `settings/system`, `settings/backup`, `settings/about`.
+Other routes: `folders/add`, `folders/edit/{folderPairId}`, `accounts`, `accounts/add`, `settings/sync`, `settings/system`, `settings/backup`, `settings/about`, `settings/licenses` (AboutLibraries list from `R.raw.aboutlibraries`).
 
 ViewModels are Hilt-injected and talk only to repositories, `SyncScheduler`, and SAF helpers. They do not speak WebDAV themselves, except account creation and account-deletion cleanup, which go through `WebDavConnectionRepository` / `WebDavClientFactory`.
 
-Overview and the widget share `SyncOverviewMetrics` and `SyncStatusDisplay` so labels and colors stay aligned: OK / Ready (green), syncing (yellow), ERROR (red). “Syncing” is true only while a worker is `RUNNING`. A job that is `ENQUEUED` because Wi-Fi or charging constraints are unmet does not count as in progress.
+Overview and the widget share `SyncOverviewMetrics` and `SyncStatusDisplay` so labels and colors stay aligned: OK / Ready (green), syncing or REVIEW (yellow), ERROR (red). “Syncing” is true only while a worker is `RUNNING`. A job that is `ENQUEUED` because Wi-Fi or charging constraints are unmet does not count as in progress.
 
 While a pass runs, Overview prefers in-memory counters from `SyncProgress` (atomics, throttled `StateFlow`). Those counts are not written per file. The finished pass writes one Room summary.
 
@@ -151,8 +153,13 @@ Stateless policy plus one orchestrator:
 | `SyncEngine` | One folder pair: load, scan, diff, transfer, log, update pair status |
 | `SyncDiffCalculator` | Directory creates, then per-file actions |
 | `SyncMethodStrategy` | Two-way, to-device, or to-cloud decision for one path |
-| `TransferExecutor` | Run actions, retry, size limits, baseline writes, live progress |
-| `ConflictResolver` | “(conflicted copy, device\|cloud, yyyy-MM-dd)” names |
+| `TransferExecutor` | Run actions, retry, size limits, resumable downloads, baseline writes, per-file events, live progress |
+| `TransferPlanner` | Orders file actions and turns an upload plus remote delete into a MOVE when the file is a rename (unique size and matching baseline mtime or hash) |
+| `ConflictResolver` | “(conflicted copy, device\|cloud, yyyy-MM-dd HH-mm-ss)” names, UTC, no `:` |
+| `ConflictPolicies` | Applies the pair’s `ConflictPolicy` to planned conflicts: keep the newer, force a side, or set them aside (`SKIP`) |
+| `FirstSyncReview` | Decides whether a first pass needs approval (it deletes something) and builds the preview |
+| `FailureReasons` | Short user text for a failed file (HTTP status or failure class), never a path or URL |
+| `BandwidthLimiter` | Token bucket shared by every transfer of a pass; `throttled()` wraps body streams |
 | `RemoteTreeScanner` | Depth-1 PROPFIND walk |
 | `EmptyFolderCleaner` | Delete ancestor folders that a delete just emptied |
 | `IdleSyncPolicy` | Skip remote work on an unchanged to-cloud tree; ancestor paths for cleanup |
@@ -170,6 +177,8 @@ Repositories are thin:
 - `FolderPairRepository` — CRUD. Deleting an account cascades pairs, baselines, and logs
 - `SyncFileStateRepository` — per-file baseline
 - `SyncLogRepository` — event rows and the session summary
+- `SyncFileEventRepository` — per-file FAILED and CONFLICT rows (§6.8)
+- `SyncPreviewRepository` — the held-back first-sync plan (§6.9)
 - `SettingsRepository` — DataStore `AppSettings`
 
 ### 5.4 Sync runtime
@@ -200,7 +209,7 @@ Constraints (periodic and manual):
 
 ## 6. Data model
 
-Database name: `webdav_sync.db`. Version 5. `MIGRATION_1_2` adds `folder_pairs.lastLocalFingerprint`. `MIGRATION_2_3` adds `folder_pairs.lastRemoteScanAt`, `sync_file_state.lastSyncedEtag`, and `sync_file_state.isDirectory`. `MIGRATION_3_4` adds `folder_pairs.lastCheapFingerprint`, `lastFullLocalScanAt`, and `lastContentHashSweepAt`. `MIGRATION_4_5` adds `folder_pairs.remoteChangePendingAt` and the `push_registrations` and `push_endpoints` tables (§6.7). Schema JSON is exported under `app/schemas`. Room enables foreign keys. There is no destructive fallback: a future version bump needs an explicit migration.
+Database name: `webdav_sync.db`. Version 6. `MIGRATION_1_2` adds `folder_pairs.lastLocalFingerprint`. `MIGRATION_2_3` adds `folder_pairs.lastRemoteScanAt`, `sync_file_state.lastSyncedEtag`, and `sync_file_state.isDirectory`. `MIGRATION_3_4` adds `folder_pairs.lastCheapFingerprint`, `lastFullLocalScanAt`, and `lastContentHashSweepAt`. `MIGRATION_4_5` adds `folder_pairs.remoteChangePendingAt` and the `push_registrations` and `push_endpoints` tables (§6.7). `MIGRATION_5_6` adds `folder_pairs.firstSyncConfirmed` (default 1, so existing pairs need no review), `ignoredFileNames` (default empty, so existing pairs behave as before), `conflictPolicy` (default `NEWER_WINS`), `sync_file_state.lastSyncedRemoteMtime`, and the `sync_file_events` and `sync_previews` tables (§6.8, §6.9). Schema JSON is exported under `app/schemas`. Room enables foreign keys. There is no destructive fallback: a future version bump needs an explicit migration.
 
 ### 6.1 `webdav_accounts`
 
@@ -223,8 +232,11 @@ Username, password, and custom CA bytes are **not** columns.
 | `remoteFolderPath` | Path under the account base URL. Default for new pairs: `/Webdavsync` |
 | `localFolderUri` | Persisted SAF tree URI |
 | `syncMethod` | `TWO_WAY`, `TO_DEVICE`, `TO_CLOUD` |
-| `excludeHiddenFiles` | Default **true**. Applied to the local scan only |
+| `excludeHiddenFiles` | Default **true**. Applied to both scans |
 | `excludedSubfolders` | Newline-joined glob list (`Converters`). Matched against relative paths |
+| `ignoredFileNames` | Newline-joined file-name globs (`*`, `?`, case-insensitive), skipped on both sides. New pairs: `~$*`, `Thumbs.db`, `desktop.ini`, `.DS_Store`. Matched by `IgnoredNames` with a linear wildcard matcher, not a regex |
+| `conflictPolicy` | `NEWER_WINS` (default), `SERVER_WINS`, `DEVICE_WINS`, `SKIP`. Used by two-way pairs only |
+| `firstSyncConfirmed` | False for a new, restored, or retargeted pair until its first pass ran or was approved |
 | `deleteEmptyFolders` | Default false. After deletes, remove emptied ancestor directories |
 | `instantUpload` | Per-pair local-change watch |
 | `enabled` | Disabled pairs are skipped by the worker |
@@ -241,15 +253,18 @@ One row per file path per pair. Unique `(folderPairId, relativePath)`.
 | `relativePath` | Local-safe relative path |
 | `lastSyncedMtime` | Local `DocumentFile.lastModified()` after a successful transfer |
 | `lastSyncedSize` | Size at that moment |
-| `lastSyncedHash` | Column exists. Nothing writes it |
+| `lastSyncedEtag` | Server ETag at that moment, when the server sent one |
+| `lastSyncedRemoteMtime` | Server `Last-Modified` at that moment. The remote-edit fallback when either ETag is missing (§7.6). Null after an upload; the next pass backfills it with `RememberInSync` |
+| `lastSyncedHash` | SHA-256 of the local file, written when the server sent no ETag or the provider reports mtime 0. Also used by rename detection |
+| `isDirectory` | Directory rows, so a directory delete is not mistaken for a file delete |
 
-Absence of a row means “this app has never completed a transfer for this path”. Cascades when the pair is deleted. `deleteForFolderPair()` exists and is not called from the editor.
+Absence of a row means “this app has never completed a transfer for this path”. Cascades when the pair is deleted. `FolderPairEditor` deletes a pair’s rows (and its preview) when the account, local folder, remote path, or sync method changes.
 
 ### 6.4 `sync_log`
 
 Append-only history. Kinds: `SYNC_START`, `SYNC_END`, `UPLOAD`, `DOWNLOAD`, `DELETE_DEVICE`, `DELETE_CLOUD`, `CONFLICT`, `ERROR`. `fileCount` is a batch total, not one row per file.
 
-A worker that actually transferred or failed writes a **session summary** on the last pair id: four counter rows plus `SYNC_END` with message `session`, all sharing one timestamp. `RecentChangesCalculator` prefers that batch. `pruneOlderThan()` exists and is never called.
+A worker that actually transferred or failed writes a **session summary** on the last pair id: four counter rows plus `SYNC_END` with message `session`, all sharing one timestamp. `RecentChangesCalculator` prefers that batch. `SyncWorker` prunes rows older than 90 days (`LOG_RETENTION_DAYS`) after each session.
 
 ### 6.5 Settings (`AppSettings`)
 
@@ -258,6 +273,7 @@ Stored in DataStore. Defaults for a new install:
 | Setting | Default |
 |---|---|
 | Upload / download size limit | none |
+| Transfer speed limit (`transferSpeedLimitKBps`) | 0 = none. Choices 256 KB/s to 50 MB/s, shared by all transfers of a pass |
 | Warn on mobile network | off |
 | Wi-Fi only | off |
 | Parallel transfers | on (cap 4, with an upload throttle described below) |
@@ -276,8 +292,8 @@ Stored in DataStore. Defaults for a new install:
 
 - `CredentialStore`: Tink AES-256-GCM in private prefs `webdav_credentials_v2`, keys `account_{id}_username` / `account_{id}_password`, associated data is the key name. The keyset is wrapped by Android Keystore alias `webdavsync_credential_master_key`. Writes use `commit()`. On open, if `webdav_credentials` from security-crypto 1.1.0-alpha06 is still present, those entries are copied and the old file is deleted only after each account can be read back. A locked keystore leaves the old file for the next open. `androidx.security:security-crypto` is not on the classpath.
 - `TrustedCertStore`: raw bytes in `files/trusted_certs/{id}.cert`. Not secret, but excluded from backup. The bytes are one extra leaf for that account’s client, on top of the system CAs. The leaf is not treated as a CA. Hostname verification stays the platform default.
-- Android backup (`backup_rules.xml`, `data_extraction_rules.xml`) excludes the credential prefs, `trusted_certs/`, the Room database (including `-wal` / `-shm`), the DataStore directory, and the UnifiedPush connector state (`database/unifiedpush-connector`, its journal, `sharedpref/unifiedpush.connector.xml`, and the embedded FCM distributor's `sharedpref/UP-embedded_fcm.xml`). `allowBackup` is true for everything else.
-- User-facing backup JSON (Settings → Backup) stores settings and folder pairs (name, account display name, base URL, remote path, SAF URI, method, exclusions, flags). It does not store passwords, certificates, baselines, or any push endpoint, key, or registration.
+- Android backup (`backup_rules.xml`, `data_extraction_rules.xml`) excludes the credential prefs, `trusted_certs/`, the Room database (including `-wal` / `-shm`), the DataStore directory, `diagnostics/`, and the UnifiedPush connector state (`database/unifiedpush-connector`, its journal, `sharedpref/unifiedpush.connector.xml`, and the embedded FCM distributor's `sharedpref/UP-embedded_fcm.xml`). `allowBackup` is true for everything else.
+- User-facing backup JSON (Settings → Backup) stores settings (including the speed limit) and folder pairs (name, account display name, base URL, remote path, SAF URI, method, exclusions, ignored names, conflict policy, flags). It does not store passwords, certificates, baselines, file events, previews, `firstSyncConfirmed`, or any push endpoint, key, or registration.
 
 ### 6.7 `push_registrations` and `push_endpoints`
 
@@ -286,6 +302,16 @@ Stored in DataStore. Defaults for a new install:
 `push_endpoints`: one row per account (`instance = account-{id}`): `state` (`REQUESTED`, `READY`, `FAILED`, `UNREGISTERED`), `vapidPublicKey` it was requested with, `endpointUrl`, `pubKey`, `authSecret`, `temporary`, `lastError`, `updatedAt`. The Web Push private key stays in the connector's `KeyManager`.
 
 Both tables cascade on account delete. Entity `toString()` leaves out URLs and keys.
+
+### 6.8 `sync_file_events`
+
+One row per file that failed or hit a conflict: `folderPairId` (FK, cascade), `timestamp`, `kind` (`FAILED` or `CONFLICT`), `relativePath`, `detail`. `detail` is `FailureReasons` text for a failure (for example `Server storage is full (HTTP 507)` or `Downloaded size does not match the server`) and which version was kept for a conflict. It never holds a URL. Indexed on `folderPairId` and `timestamp`.
+
+A pass that reached the transfer phase replaces the pair’s `FAILED` rows, so the list is always the last pass. `CONFLICT` rows accumulate until the user clears them. A conflict set aside by the `SKIP` policy is recorded once per path (`recordOnce`) while it persists. `SyncWorker` removes rows older than 90 days and keeps at most the newest 100 per pair.
+
+### 6.9 `sync_previews`
+
+At most one row per pair (`folderPairId` is the primary key, FK with cascade): `createdAt`, counts of uploads, downloads, device deletes, cloud deletes, and conflicts, upload and download bytes, and up to 50 sample paths stored as `<code>:<path>` (`U`, `D`, `L`, `R`, `C`). Written only while `firstSyncConfirmed` is false (§7.6.1). Deleted on approval, when a later first pass needs no review, and when the pair is retargeted.
 
 ## 7. Sync pipeline
 
@@ -311,10 +337,16 @@ sequenceDiagram
         E->>E: MKCOL remote path unless last status was OK
         E->>R: PROPFIND walk
         E->>DB: load baseline
+        E->>E: drop baseline rows now hidden, excluded, or ignored
         E->>D: compute actions
+        E->>E: apply the pair's conflict policy
+        opt first pass deletes and is not approved
+            E->>DB: save preview, status REVIEW, stop
+        end
         E->>T: executeAll
-        T->>DB: upsert or delete baseline per finished file
+        T->>DB: upsert or delete baseline per finished file, file events
         E->>E: empty-folder cleanup of delete ancestors
+        E->>E: media scan of downloaded media
         E->>DB: pair status, session counters
     end
 ```
@@ -337,6 +369,8 @@ The worker returns `Result.success()` even when pairs reported errors. That is d
 `LocalTreeScanner` lists each directory with one `DocumentsContract` query (name, size, mime type, last-modified). A failed query throws, so a provider error is not treated as an empty tree.
 
 - Names starting with `.` are skipped, including their children, when `excludeHiddenFiles` is true.
+- Temporary names (`.tmp`, `.temp`, `.part`, `.partial`, `.crdownload`, `.download`) are always skipped. The app’s own `.webdavsync.partial` downloads are collected separately so stale ones can be removed (§7.7).
+- File names that match the pair’s `ignoredFileNames` are skipped. The same filter runs on the remote scan.
 - `PathExclusion` globs are skipped and not descended into.
 - A relative path is the chain of display names (`RelativePaths.joinRelative`).
 - The scanner does not rewrite names. The on-disk SAF name is the path key.
@@ -404,7 +438,7 @@ The diff never emits “delete directory”. Directory removal happens only in `
 - No baseline and entry present → `NEW`
 - Baseline and entry missing → `DELETED`
 - Local present: `MODIFIED` when size differs or mtime differs by more than 2 seconds (`MTIME_TOLERANCE_MS`)
-- Remote present: `MODIFIED` only when **size** differs. Remote mtime and ETag are ignored, on purpose, because server `Last-Modified` often disagrees with the stored local mtime and used to cause false conflicts
+- Remote present: `MODIFIED` when the size differs, or when both the live and the stored ETag are known and differ, or, when either ETag is missing, when the live `Last-Modified` differs from `lastSyncedRemoteMtime`. Server time is only compared with server time, so clock skew between phone and server cannot cause a conflict. A missing stored value is never a change; `RememberInSync` fills it in on the next pass without a transfer
 
 Two-way matrix (simplified):
 
@@ -420,14 +454,21 @@ Two-way matrix (simplified):
 | new or modified | deleted | upload |
 | both present, sizes equal | | none, even if mtimes differ |
 | both present, sizes differ, looks like a partial transfer | | upload the larger, or download if remote is larger |
-| otherwise both changed | | `Conflict`, newer mtime wins, tie goes to local |
+| otherwise both changed | | `Conflict`, resolved by the pair’s `conflictPolicy` (default: newer mtime wins, tie goes to local) |
 
-“Looks like a partial transfer” means: the path is already a conflicted copy, or there is no baseline and both sides are `NEW`, or the baseline size equals the larger side and the other side is smaller.
+“Looks like a partial transfer” means: the path is already a conflicted copy, or a baseline exists, its size equals the larger side, and the other side is smaller.
 
-To-device and to-cloud do **not** use that three-way table. They compare the two live trees directly:
+To-device and to-cloud do **not** use that three-way table. They use the baseline to decide whether a side is in sync:
 
-- To device: download when the remote file is missing locally, or when size or mtime (2 s) disagrees. Delete local only when a baseline exists, the remote file is gone, and the local file is still there. Local-only files with no baseline are left alone.
-- To cloud: mirror image. Upload on local-only or on size/mtime disagreement. Delete remote only when a baseline exists and the local file is gone.
+- To device: download when the file is missing locally, when there is no baseline and the sizes differ, or when the remote file changed against the baseline (size, ETag, or server mtime as above) or the local size no longer matches. Delete local only when a baseline exists, the remote file is gone, and the local file is still there. Local-only files with no baseline are left alone.
+- To cloud: upload when the file is missing remotely, when there is no baseline and the sizes differ, or when the local file changed against the baseline or the remote file no longer matches it. Delete remote only when a baseline exists and the local file is gone.
+- In both, matching sizes without a baseline record one (`RememberInSync`) instead of transferring.
+
+### 7.6.1 Conflict policy and first-sync review
+
+`ConflictPolicies.apply` runs on the action list before anything is transferred. `NEWER_WINS` keeps the winner chosen by the diff. `SERVER_WINS` and `DEVICE_WINS` force the winning side; the loser is still preserved as a conflicted copy. `SKIP` removes the conflicts from the plan; `SyncEngine` records one `CONFLICT` event per path and both versions stay as they are.
+
+When `firstSyncConfirmed` is false and `FirstSyncReview.needsReview` finds a delete on either side (file or folder), the engine stores a `sync_previews` row, sets status `REVIEW`, keeps Last sync, and returns without a transfer. Uploads, downloads, and conflicts alone do not need a review, because they keep every version. Otherwise the engine sets `firstSyncConfirmed` and drops any stale preview. Approving the review in Folders sets the flag, deletes the preview, and enqueues a sync for that pair. The idle shortcuts require status `OK`, so a pair in `REVIEW` is always fully scanned.
 
 ### 7.7 Transfers
 
@@ -443,14 +484,21 @@ Per file:
 | Action | Behavior |
 |---|---|
 | Upload | Skip empty files and files over the upload limit. PUT. On HTTP failure, delete the remote object if its listed size is smaller than the local file. Re-stat locally; refuse to baseline a file that became empty. Baseline stores the local size and mtime |
-| Download | Skip when PROPFIND size is already over the download limit. Stream to SAF (`"wt"`). If a limit is set, stop and delete the partial when the stream exceeds it. On coroutine cancel before baseline, delete the partial. Baseline uses the **local** mtime after write, not the server mtime |
+| Download | Skip when PROPFIND size is already over the download limit. Stream into a hidden sibling `.<name≤100>.<8 hex>.webdavsync.partial` (`PartialDownloads`; the hash covers the name and ETag, so each remote version has its own partial). With a strong ETag and a partial shorter than the file, send `Range: bytes=<n>-` with `If-Range: <etag>` and append only when the response starts at exactly `n`; a `200` rewrites the partial from byte 0, any other start or an ETag change is `UnusableRangeResponse` (not retried, partial deleted). Only a network error or timeout keeps the partial; a cancel keeps it only with a strong ETag. The finished size must equal `Content-Range` total / `Content-Length`, or the PROPFIND size when the response has neither (`SIZE_MISMATCH`). Then `LocalFileIo.replace` moves it over the target. Baseline stores the **local** size and mtime after the move, the remote ETag and remote mtime, and a SHA-256 when there is no ETag or the provider reports mtime 0. If a limit is set, the stream stops and the partial is deleted once it exceeds the limit. Partials untouched for 3 days are deleted at the start of the transfer phase |
 | Delete local | `DocumentFile.delete`, then drop the baseline. The boolean result is ignored |
 | Delete remote | DELETE. HTTP 404 counts as success. Other failures retry. Baseline dropped on success |
+| Move remote | Planned by `TransferPlanner` when an upload and a remote delete have a unique equal size **and** the local file matches the deleted path’s baseline (mtime within 2 s, or the same hash). MOVE with `Overwrite: F`; on failure it falls back to upload. The delete is guarded so the only remaining copy is never removed first |
 | Conflict | Copy the losing side aside, apply the winner (upload or download), then try to upload the conflict copy in the same pass. A conflict path is never given another “(conflicted copy)” layer; it is repaired by size instead |
 
 Retries: `retryAttempts.coerceAtLeast(1)` attempts, then `delay(retryWaitMinutes)`. Non-retryable results (`Skipped`, success) return immediately. `CancellationException` is rethrown **if it escapes** `executeFileAction`. WebDAV calls go through `runCatchingWebDav`, which catches every `Exception` (including cancellation) and returns `Result.failure`.
 
 Size limits are global settings, in bytes. The UI edits them as megabytes. Null means no limit. Conflict preservation downloads the remote loser with `copyTo` and does not consult the download limit. Conflict winner downloads are invoked with `remoteSizeBytes = 0`, so the pre-check is skipped; the streaming check still applies when a limit is set.
+
+Speed limit: `TransferContext.bandwidth` is one `BandwidthLimiter` (token bucket, 250 ms burst) per pass, shared by all parallel transfers. Upload bodies and download streams are wrapped with `throttled()`. It blocks the IO thread per read, so a cancel stops within one buffer.
+
+Per-file events: each failed action adds a `FAILED` row with `FailureReasons` text, and each conflict copy adds a `CONFLICT` row naming the kept version. They are written once at the end of `executeAll`, replacing the pair’s previous `FAILED` rows. A pass cancelled after the directory phase appends without replacing.
+
+Media scan: after `executeAll`, `MediaIndexer.index` passes the downloaded image, video, and audio paths to `MediaScannerConnection.scanFile` in one call per pair. Only trees from `com.android.externalstorage.documents` map to a file path; other providers are skipped.
 
 Live progress counts uploads, downloads, and deletes. A conflict also counts as an upload or a download of the winning side. Skips and failures do not move the counters. The worker’s session summary is the number Overview keeps after the pass. An all-zero pass does not replace the previous summary. An idle follow-up does not overwrite Last sync / duration (`SyncOutcome.isIdleNoOp` and an empty action list).
 
@@ -474,11 +522,11 @@ TLS uses `TrustedCertTrustManagerFactory`: system CAs, plus one optional importe
 
 Auth probe (`AuthSchemeDetector`): unauthenticated `PROPFIND` `Depth: 0`. On 401, Digest wins if any `WWW-Authenticate` value starts with `Digest`; otherwise Basic. Any non-401 response selects Basic. The account client installs exactly one of Basic or Digest. Basic sends `Authorization` on every request. Digest waits for the challenge.
 
-List asks for `resourcetype`, `getcontentlength`, `getlastmodified`, and `getetag`. Exists is HEAD on the collection URL; HTTP 404 is false. MOVE sends `Overwrite: F`. Quota is a Depth-0 PROPFIND of `quota-available-bytes` and `quota-used-bytes`. RFC 4331 values −1, −2, and −3, and an omitted property, become “unknown”. Total is available + used when both are present. A failed refresh keeps the previous stored numbers. GET sends `Accept-Encoding: identity`.
+List asks for `resourcetype`, `getcontentlength`, `getlastmodified`, and `getetag`. Exists is HEAD on the collection URL; HTTP 404 is false. MOVE sends `Overwrite: F`. Quota is a Depth-0 PROPFIND of `quota-available-bytes` and `quota-used-bytes`. RFC 4331 values −1, −2, and −3, and an omitted property, become “unknown”. Total is available + used when both are present. A failed refresh keeps the previous stored numbers. GET sends `Accept-Encoding: identity`; a resumed GET adds `Range` and `If-Range` (§7.7) and `HttpContentRange` reads the `206` `Content-Range`. A `206` without a usable `Content-Range` is `UnusableRangeResponse`.
 
 dav4jvm’s CalDAV and CardDAV property classes are removed from the jar before compile (`stripDav4jvmFactories`). PROPFIND still includes those namespace prefixes. R8 does not keep `at.bitfire.dav4jvm` as a whole.
 
-HTTP failures are classified by `WebDavErrorMapping` using exception type, or by scraping a 3-digit 4xx/5xx out of the message text.
+HTTP failures are classified by `WebDavErrorMapping`: dav4jvm’s `HttpException` by its status code (it is not an `IOException`), other exceptions by type, and as a last resort by a 3-digit 4xx/5xx in the message text.
 
 ## 8. When sync runs
 
@@ -549,7 +597,7 @@ Delete account is a two-step dialog. The optional “also delete the files” pa
 - Releases the SAF grant when no remaining pair uses that URI.
 - Then deletes the account row, credentials, and certificate. Folder pairs and baselines cascade.
 
-Editing a folder pair keeps Last sync, duration, and status when the remote path string is unchanged, and keeps the local fingerprint when the SAF URI is unchanged. The baseline table is left as-is in every edit path, including account, path, and method changes.
+Editing a folder pair through `FolderPairEditor`: changing the account, local folder, remote path, or sync method clears Last sync, duration, status, the fingerprints, the baseline, and the preview, and sets `firstSyncConfirmed` to false, so the next pass is a new first sync (with a review if it deletes). Other edits keep all of them. Turning on “Exclude hidden files” drops the baseline rows of hidden paths. A changed local folder releases the old SAF grant when no other pair uses it. The enable switch writes only `enabled` (`setEnabled`), so a stale row on screen cannot overwrite a newer sync result.
 
 Deleting a pair removes the row (cascade baseline and logs) and releases the SAF grant if no other pair still uses that URI. It does not delete files. The confirm dialog says so.
 
@@ -557,7 +605,7 @@ Deleting a pair removes the row (cascade baseline and logs) and releases the SAF
 
 Export writes pretty-printed JSON (`version: 1`) to a user-chosen URI: settings plus folder pairs.
 
-Import reads at most 5 MiB, checks the version, replaces settings field-by-field (missing booleans keep the current value), then:
+Import reads at most 5 MiB, checks the version, replaces settings field-by-field (missing booleans keep the current value; the speed limit is restored), then:
 
 1. Keeps a pair only when an existing account has the same `baseUrl` string, the remote path passes `WebDavPathSafety`, and the SAF URI still has read/write access.
 2. Releases SAF grants for **every current pair**.
@@ -589,7 +637,10 @@ These are properties of the current design, not a claim that every edge is safe.
 - An imported certificate is an additional trust anchor for that account’s client only. Hostname verification stays on the platform default.
 - Remote path segments `.` and `..` are rejected before the URL is built. Href handling uses the last path segment and rejoins it under the current folder, so a PROPFIND href that points at another host is not fetched as that URL.
 - SAF is the only local filesystem access. Grants are persisted on pick and released when the last pair using them is removed.
-- Backup transport is told to skip the database, DataStore, credentials, and custom certs.
+- Backup transport is told to skip the database, DataStore, credentials, custom certs, and the diagnostic log.
+- Ignored-name globs come from the user or a backup file. `IgnoredNames` matches them with a linear wildcard matcher (one backtrack point, O(pattern × name)), so a crafted pattern cannot cause catastrophic regex backtracking. Backup import drops blank names, names with `/`, and duplicates.
+- `SyncShortcutActivity` is not exported. Pinned shortcuts are started by the launcher as this app, so no other app can start a sync through it.
+- File-event details and `FailureReasons` never include a URL or server response body.
 - The sync notification receiver is not exported. Its `PendingIntent`s are explicit and immutable.
 - Release builds are minified (R8). The platform `XmlPullParser` parses PROPFIND. There is no keep rule for dav4jvm as a whole. CalDAV and CardDAV property classes are not in the APK.
 - WebDAV-Push: a registration URL is `DELETE`d only when its scheme, host, and port equal the account base URL; otherwise no request is built. `Location` is validated (absolute `https`, ≤ 2048 printable ASCII, no `"` or `\`) before it is stored or sent in `Push-Dont-Notify`. Only messages the connector decrypted are used, and a topic is matched only against `ACTIVE` rows of the instance's own account. Push XML parsing is namespace-aware, rejects DOCTYPE, and is capped at 64 KiB (multistatus) / 4 KiB (message).
@@ -604,15 +655,16 @@ These are properties of the current design, not a claim that every edge is safe.
 
 `keystore.properties` and `*.keystore` / `*.jks` are gitignored. `keystore.properties` carries `storeFile` and `keyAlias` only; the passwords come from `WEBDAV_SYNC_STORE_PASSWORD_FILE` / `WEBDAV_SYNC_KEY_PASSWORD_FILE` (files outside the repository) or, for a local-only build, from the plaintext keys in that file. No password means an unsigned release APK. ProGuard rules do not keep the WebDAV stack. There are no app-class keep rules.
 
-Unit tests cover diff cases, conflict names, idle policy, scheduler constraints, folder-change decisions, overview metrics, path sanitizing, Room DAO behavior, the 4 → 5 migration, and WebDAV-Push (XML, protocol client against MockWebServer with AngaraDAV-shaped fixtures, `Push-Dont-Notify`, planner, manager state machine, event routing, status text, log privacy). They run on the JVM with Robolectric where Android APIs are required.
+Unit tests (288) cover diff cases including ETag and server-mtime edits, conflict names and policies, first-sync review, transfer planning (rename checks), idle policy, scheduler constraints, folder-change decisions, overview metrics and status colors, path sanitizing, ignored names, partial-download names, media-scan paths, `Content-Range` parsing, ranged and plain downloads against MockWebServer, failure reasons, the bandwidth limiter (fake clock), the folder-pair editor, backup JSON, Room DAO behavior, the migrations up to 6, and WebDAV-Push (XML, protocol client against MockWebServer with AngaraDAV-shaped fixtures, `Push-Dont-Notify`, planner, manager state machine, event routing, status text, log privacy). They run on the JVM with Robolectric where Android APIs are required. `TransferExecutor` and `SyncEngine` have no direct tests, because they need a SAF provider.
 
 ## 15. Operational facts worth remembering
 
-- A file becomes “known” when a transfer or a `RememberInSync` result writes a baseline row (size, mtime, and ETag or content hash when the server or the clock does not make a later edit visible).
+- A file becomes “known” when a transfer or a `RememberInSync` result writes a baseline row (size, mtime, server ETag and server mtime, and a content hash when the server or the clock does not make a later edit visible).
 - Two-way, to-device, and to-cloud can skip the network when the full local fingerprint is unchanged, mtimes are real, the last status is OK, and the last remote scan is under 24 hours old. A remote-only edit waits for that cap, or for a WebDAV-Push notification when push is on.
 - One-way sameness uses that baseline, not a raw local-mtime versus remote `Last-Modified` compare.
-- Overview status is ERROR if any enabled pair’s last status is ERROR. Otherwise it is the status of the pair with the newest `lastSyncAt`.
-- Renames are delete-plus-add. There is no move detection.
+- Overview status is ERROR if any enabled pair’s last status is ERROR, otherwise REVIEW if any enabled pair waits for its first-sync review. Otherwise it is the status of the pair with the newest `lastSyncAt`.
+- A rename is a remote MOVE only when the planner can prove it (unique size and a baseline mtime or hash match). Anything else is delete-plus-add.
+- Server support for ETags, Range, and WebDAV-Push varies. `doc/servers.md` has the per-server notes and `curl` checks.
 - The app will not follow an HTTP redirect to a canonical WebDAV URL. The saved base URL has to be the URL that answers `PROPFIND` directly.
 - WebDAV-Push is best effort. A push is lost if the phone is offline longer than the server's message TTL (AngaraDAV 2.5.3 uses 1 hour), so the 24-hour remote-scan cap and periodic sync stay as the safety net.
 

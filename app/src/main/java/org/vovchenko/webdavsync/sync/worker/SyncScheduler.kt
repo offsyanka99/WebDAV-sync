@@ -313,6 +313,8 @@ class SyncScheduler @Inject constructor(
             .setInputData(Data.Builder().putLong(ContentWatchWorker.KEY_FOLDER_PAIR_ID, pair.id).build())
             .setConstraints(buildContentWatchConstraints(treeUri))
             .addTag(CONTENT_WATCH_TAG)
+            // cancelStaleContentWatches reads the pair id back from this tag.
+            .addTag(contentWatchName(pair.id))
             .build()
 
         workManager.enqueueUniqueWork(contentWatchName(pair.id), policy, request)

@@ -32,7 +32,11 @@ class ConflictResolver @Inject constructor() {
     }
 
     private companion object {
+        /**
+         * No `:` in the time. Android storage providers rewrite it to `_`, which made every local
+         * conflict copy fail, and Windows clients of the same server cannot store it either.
+         */
         val DATE_FORMAT: DateTimeFormatter =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC)
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm-ss").withZone(ZoneOffset.UTC)
     }
 }

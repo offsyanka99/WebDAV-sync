@@ -7,8 +7,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material.icons.Icons
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -173,10 +177,20 @@ fun LabelWithInfoIcon(
         modifier = modifier,
     )
     if (showDialog) {
+        // A max height gives the text a bound. Without one the dialog grows to the full
+        // description and the window clips it, so the rest cannot be scrolled into view.
+        val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.45f).dp
         AlertDialog(
             onDismissRequest = { showDialog = false },
             title = { Text(label) },
-            text = { Text(infoDescription) },
+            text = {
+                Text(
+                    text = infoDescription,
+                    modifier = Modifier
+                        .heightIn(max = maxBodyHeight)
+                        .verticalScroll(rememberScrollState()),
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { showDialog = false }) { Text("OK") }
             },

@@ -4,7 +4,9 @@ import androidx.room.TypeConverter
 import org.vovchenko.webdavsync.data.local.push.PushEndpointState
 import org.vovchenko.webdavsync.data.local.push.PushRegistrationState
 import org.vovchenko.webdavsync.data.model.AuthScheme
+import org.vovchenko.webdavsync.data.model.ConflictPolicy
 import org.vovchenko.webdavsync.data.model.SyncEventType
+import org.vovchenko.webdavsync.data.model.SyncFileEventKind
 import org.vovchenko.webdavsync.data.model.SyncMethod
 
 class Converters {
@@ -25,6 +27,19 @@ class Converters {
 
     @TypeConverter
     fun toSyncEventType(value: String): SyncEventType = SyncEventType.valueOf(value)
+
+    @TypeConverter
+    fun fromConflictPolicy(value: ConflictPolicy): String = value.name
+
+    @TypeConverter
+    fun toConflictPolicy(value: String): ConflictPolicy =
+        ConflictPolicy.entries.firstOrNull { it.name == value } ?: ConflictPolicy.NEWER_WINS
+
+    @TypeConverter
+    fun fromSyncFileEventKind(value: SyncFileEventKind): String = value.name
+
+    @TypeConverter
+    fun toSyncFileEventKind(value: String): SyncFileEventKind = SyncFileEventKind.valueOf(value)
 
     @TypeConverter
     fun fromPushRegistrationState(value: PushRegistrationState): String = value.name

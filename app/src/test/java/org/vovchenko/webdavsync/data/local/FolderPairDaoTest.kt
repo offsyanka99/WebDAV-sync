@@ -139,4 +139,45 @@ class FolderPairDaoTest {
         assertEquals("OK", stored.lastSyncStatus)
         assertEquals(42L, stored.remoteChangePendingAt)
     }
+
+    @Test
+    fun `sync result keeps an edit saved during the pass`() = runTest {
+        val accountId = insertAccount()
+        val repository = FolderPairRepository(db.folderPairDao(), db)
+        val id = db.folderPairDao().insert(
+            FolderPairEntity(accountId = accountId, name = "A", remoteFolderPath = "a", localFolderUri = "content://a"),
+        )
+        val atStart = db.folderPairDao().observeById(id).first()!!
+        repository.update(atStart.copy(name = "Renamed", excludedSubfolders = listOf("cache")))
+        repository.setEnabled(id, false)
+
+        val written = repository.updateSyncResult(atStart.copy(lastSyncStatus = "OK", lastSyncAt = 7L))
+
+        val stored = db.folderPairDao().observeById(id).first()!!
+        assertEquals(true, written)
+        assertEquals("OK", stored.lastSyncStatus)
+        assertEquals(7L, stored.lastSyncAt)
+        assertEquals("Renamed", stored.name)
+        assertEquals(listOf("cache"), stored.excludedSubfolders)
+        assertEquals(false, stored.enabled)
+    }
+
+    @Test
+    fun `sync result is dropped when the pair was re-pointed`() = runTest {
+        val accountId = insertAccount()
+        val repository = FolderPairRepository(db.folderPairDao(), db)
+        val id = db.folderPairDao().insert(
+            FolderPairEntity(accountId = accountId, name = "A", remoteFolderPath = "a", localFolderUri = "content://a"),
+        )
+        val atStart = db.folderPairDao().observeById(id).first()!!
+        repository.update(atStart.copy(localFolderUri = "content://b"))
+
+        val written = repository.updateSyncResult(atStart.copy(lastSyncStatus = "OK", lastLocalFingerprint = 9L))
+
+        val stored = db.folderPairDao().observeById(id).first()!!
+        assertEquals(false, written)
+        assertEquals("content://b", stored.localFolderUri)
+        assertNull(stored.lastSyncStatus)
+        assertNull(stored.lastLocalFingerprint)
+    }
 }

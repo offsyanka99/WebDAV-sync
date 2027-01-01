@@ -1,9 +1,13 @@
 package org.vovchenko.webdavsync.domain.sync
 
+import android.net.Uri
+import kotlinx.coroutines.flow.first
 import org.vovchenko.webdavsync.data.local.FolderPairEntity
 import org.vovchenko.webdavsync.data.local.saf.PathFilters
+import org.vovchenko.webdavsync.data.local.saf.SafFolderAccess
 import org.vovchenko.webdavsync.data.repository.FolderPairRepository
 import org.vovchenko.webdavsync.data.repository.SyncFileStateRepository
+import org.vovchenko.webdavsync.data.repository.SyncPreviewRepository
 import javax.inject.Inject
 
 /** Decides when a folder-pair edit invalidates the three-way baseline. */
@@ -25,6 +29,8 @@ object FolderPairEditPolicy {
             lastCheapFingerprint = if (reset) null else previous.lastCheapFingerprint,
             lastFullLocalScanAt = if (reset) null else previous.lastFullLocalScanAt,
             lastContentHashSweepAt = if (reset) null else previous.lastContentHashSweepAt,
+            // A new baseline is a new first sync, so it goes through the review again.
+            firstSyncConfirmed = if (reset) false else previous.firstSyncConfirmed,
         )
     }
 }
@@ -36,6 +42,8 @@ object FolderPairEditPolicy {
 class FolderPairEditor @Inject constructor(
     private val folderPairRepository: FolderPairRepository,
     private val syncFileStateRepository: SyncFileStateRepository,
+    private val syncPreviewRepository: SyncPreviewRepository,
+    private val safFolderAccess: SafFolderAccess,
 ) {
     suspend fun save(previous: FolderPairEntity?, draft: FolderPairEntity) {
         if (previous == null) {
@@ -45,6 +53,7 @@ class FolderPairEditor @Inject constructor(
         val persisted = FolderPairEditPolicy.forSave(previous, draft)
         if (FolderPairEditPolicy.resetsBaseline(previous, draft)) {
             syncFileStateRepository.deleteForFolderPair(previous.id)
+            syncPreviewRepository.delete(previous.id)
         } else if (draft.excludeHiddenFiles && !previous.excludeHiddenFiles) {
             val hidden = syncFileStateRepository.getForFolderPair(previous.id)
                 .filter { PathFilters.isHidden(it.relativePath) }
@@ -53,5 +62,28 @@ class FolderPairEditor @Inject constructor(
             }
         }
         folderPairRepository.update(persisted)
+        if (previous.localFolderUri != persisted.localFolderUri) {
+            releaseGrantIfUnused(previous.localFolderUri)
+        }
+    }
+
+    /** Deletes the configuration only; files on both sides stay. */
+    suspend fun delete(pair: FolderPairEntity) {
+        folderPairRepository.delete(pair)
+        releaseGrantIfUnused(pair.localFolderUri)
+    }
+
+    /**
+     * Gives the persisted folder permission back once no pair uses [localFolderUri]. Android caps
+     * persisted grants per app, and a kept grant is access the user no longer asked for.
+     */
+    suspend fun releaseGrantIfUnused(localFolderUri: String) {
+        val referenced = folderPairRepository.observeAll().first().any { it.localFolderUri == localFolderUri }
+        if (referenced) return
+        // Throws when nothing was persisted for the URI, e.g. a grant the user already revoked.
+        try {
+            safFolderAccess.releaseAccess(Uri.parse(localFolderUri))
+        } catch (_: SecurityException) {
+        }
     }
 }

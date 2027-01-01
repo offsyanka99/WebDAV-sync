@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+import org.vovchenko.webdavsync.data.model.SyncMethod
 
 @Dao
 interface FolderPairDao {
@@ -49,4 +50,39 @@ interface FolderPairDao {
 
     @Query("SELECT * FROM folder_pairs WHERE remoteChangePendingAt IS NOT NULL AND enabled = 1")
     suspend fun getRemoteChangePending(): List<FolderPairEntity>
+
+    @Query("UPDATE folder_pairs SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("UPDATE folder_pairs SET firstSyncConfirmed = :confirmed WHERE id = :id")
+    suspend fun setFirstSyncConfirmed(id: Long, confirmed: Boolean)
+
+    /**
+     * Writes only the columns a sync pass owns, so an edit saved while the pass ran is kept.
+     * Nothing is written when the pair was re-pointed (account, folders or method) meanwhile:
+     * those edits reset the sync state and the old pass's fingerprints do not apply.
+     */
+    @Query(
+        "UPDATE folder_pairs SET lastSyncAt = :lastSyncAt, lastSyncDurationMs = :lastSyncDurationMs, " +
+            "lastSyncStatus = :lastSyncStatus, lastLocalFingerprint = :lastLocalFingerprint, " +
+            "lastRemoteScanAt = :lastRemoteScanAt, lastCheapFingerprint = :lastCheapFingerprint, " +
+            "lastFullLocalScanAt = :lastFullLocalScanAt, lastContentHashSweepAt = :lastContentHashSweepAt " +
+            "WHERE id = :id AND accountId = :accountId AND localFolderUri = :localFolderUri " +
+            "AND remoteFolderPath = :remoteFolderPath AND syncMethod = :syncMethod",
+    )
+    suspend fun updateSyncResult(
+        id: Long,
+        accountId: Long,
+        localFolderUri: String,
+        remoteFolderPath: String,
+        syncMethod: SyncMethod,
+        lastSyncAt: Long?,
+        lastSyncDurationMs: Long?,
+        lastSyncStatus: String?,
+        lastLocalFingerprint: Long?,
+        lastRemoteScanAt: Long?,
+        lastCheapFingerprint: Long?,
+        lastFullLocalScanAt: Long?,
+        lastContentHashSweepAt: Long?,
+    ): Int
 }

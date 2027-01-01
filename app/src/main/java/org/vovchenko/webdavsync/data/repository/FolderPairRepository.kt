@@ -37,6 +37,31 @@ class FolderPairRepository @Inject constructor(
 
     suspend fun getRemoteChangePending(): List<FolderPairEntity> = dao.getRemoteChangePending()
 
+    suspend fun setEnabled(id: Long, enabled: Boolean) = dao.setEnabled(id, enabled)
+
+    suspend fun setFirstSyncConfirmed(id: Long, confirmed: Boolean) = dao.setFirstSyncConfirmed(id, confirmed)
+
+    /**
+     * Stores the sync-owned columns of [result]. The rest of the row (name, filters, toggles) is
+     * not touched, so an edit saved during the pass survives. Returns false when the pair was
+     * deleted or re-pointed meanwhile.
+     */
+    suspend fun updateSyncResult(result: FolderPairEntity): Boolean = dao.updateSyncResult(
+        id = result.id,
+        accountId = result.accountId,
+        localFolderUri = result.localFolderUri,
+        remoteFolderPath = result.remoteFolderPath,
+        syncMethod = result.syncMethod,
+        lastSyncAt = result.lastSyncAt,
+        lastSyncDurationMs = result.lastSyncDurationMs,
+        lastSyncStatus = result.lastSyncStatus,
+        lastLocalFingerprint = result.lastLocalFingerprint,
+        lastRemoteScanAt = result.lastRemoteScanAt,
+        lastCheapFingerprint = result.lastCheapFingerprint,
+        lastFullLocalScanAt = result.lastFullLocalScanAt,
+        lastContentHashSweepAt = result.lastContentHashSweepAt,
+    ) > 0
+
     suspend fun delete(folderPair: FolderPairEntity) = dao.delete(folderPair)
 
     /** Removes every folder pair (cascades sync state/log rows). */

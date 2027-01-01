@@ -118,20 +118,76 @@ class DavListingTest {
     }
 
     @Test
-    fun `download returns the body the caller closes`() = runBlocking {
+    fun `download hands the open body to the caller`() = runBlocking {
         server.enqueue(
             MockResponse.Builder()
             .code(200)
             .body("hello-bytes")
             .build(),
         )
-        val stream = client.download("test 2/my file.txt").getOrThrow()
-        val text = stream.use { it.readBytes().decodeToString() }
+        val (text, start, total) = client.download("test 2/my file.txt") { response ->
+            Triple(response.body.readBytes().decodeToString(), response.startOffset, response.totalBytes)
+        }.getOrThrow()
         assertEquals("hello-bytes", text)
+        assertEquals(0L, start)
+        assertEquals(11L, total)
         val get = server.takeRequest()
         assertEquals("GET", get.method)
         assertEquals("/dav/test%202/my%20file.txt", get.target)
         assertEquals("identity", get.headers["Accept-Encoding"])
+        assertNull(get.headers["Range"])
+        assertNull(get.headers["If-Range"])
+    }
+
+    @Test
+    fun `resume asks for the rest of the file guarded by the etag`() = runBlocking {
+        server.enqueue(
+            MockResponse.Builder()
+            .code(206)
+            .setHeader("Content-Range", "bytes 5-10/11")
+            .setHeader("ETag", "\"abc\"")
+            .body("-bytes")
+            .build(),
+        )
+        val (text, start, total) = client.download("my file.txt", offset = 5, ifRange = "\"abc\"") { response ->
+            Triple(response.body.readBytes().decodeToString(), response.startOffset, response.totalBytes)
+        }.getOrThrow()
+        assertEquals("-bytes", text)
+        assertEquals(5L, start)
+        assertEquals(11L, total)
+        val get = server.takeRequest()
+        assertEquals("bytes=5-", get.headers["Range"])
+        assertEquals("\"abc\"", get.headers["If-Range"])
+    }
+
+    @Test
+    fun `a server that ignores the range sends the whole file from byte 0`() = runBlocking {
+        server.enqueue(MockResponse.Builder().code(200).body("hello-bytes").build())
+        val (text, start) = client.download("my file.txt", offset = 5, ifRange = "\"abc\"") { response ->
+            response.body.readBytes().decodeToString() to response.startOffset
+        }.getOrThrow()
+        assertEquals("hello-bytes", text)
+        assertEquals(0L, start)
+    }
+
+    @Test
+    fun `206 without a content range fails without reading the body`() = runBlocking {
+        server.enqueue(MockResponse.Builder().code(206).body("-bytes").build())
+        var consumed = false
+        val failure = client.download("my file.txt", offset = 5, ifRange = "\"abc\"") { consumed = true }
+            .exceptionOrNull()
+        assertFalse(consumed)
+        assertTrue(failure.toString(), failure is WebDavException.Unknown)
+        assertTrue(failure.toString(), failure!!.cause is UnusableRangeResponse)
+    }
+
+    @Test
+    fun `download 404 fails before the body is handed out`() = runBlocking {
+        server.enqueue(MockResponse.Builder().code(404).build())
+        var consumed = false
+        val failure = client.download("gone.txt") { consumed = true }.exceptionOrNull()
+        assertFalse(consumed)
+        assertTrue(failure.toString(), failure is WebDavException.NotFound)
     }
 
     companion object {

@@ -47,6 +47,7 @@ class SettingsDataStore @Inject constructor(
         val autoStartOnBoot = booleanPreferencesKey("auto_start_on_boot")
         val diagnosticLogEnabled = booleanPreferencesKey("diagnostic_log_enabled")
         val instantDownloadEnabled = booleanPreferencesKey("instant_download_enabled")
+        val transferSpeedLimitKBps = intPreferencesKey("transfer_speed_limit_kbps")
     }
 
     private fun Preferences.toAppSettings(): AppSettings {
@@ -70,6 +71,7 @@ class SettingsDataStore @Inject constructor(
             autoStartOnBoot = this[Keys.autoStartOnBoot] ?: defaults.autoStartOnBoot,
             diagnosticLogEnabled = this[Keys.diagnosticLogEnabled] ?: defaults.diagnosticLogEnabled,
             instantDownloadEnabled = this[Keys.instantDownloadEnabled] ?: defaults.instantDownloadEnabled,
+            transferSpeedLimitKBps = this[Keys.transferSpeedLimitKBps] ?: defaults.transferSpeedLimitKBps,
         ).clamped()
     }
 
@@ -98,5 +100,6 @@ class SettingsDataStore @Inject constructor(
         this[Keys.autoStartOnBoot] = settings.autoStartOnBoot
         this[Keys.diagnosticLogEnabled] = settings.diagnosticLogEnabled
         this[Keys.instantDownloadEnabled] = settings.instantDownloadEnabled
+        this[Keys.transferSpeedLimitKBps] = settings.transferSpeedLimitKBps
     }
 }
